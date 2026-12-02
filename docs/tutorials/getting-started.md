@@ -2,7 +2,7 @@
 
 This tutorial takes you from zero to your first Canvas query: install the CLI, connect it to your school's Canvas instance, and read your own data from the terminal. It takes about five minutes.
 
-> All outputs in the guides were captured from real runs of `canvas-cli` against a Canvas instance for a fictional student, *Alex Rivera*. IDs, names, URLs, request IDs, and timing values will differ in your account.
+> All outputs in the guides were captured from real runs of `canvas-cli` against a local Canvas API stub for a fictional student, *Alex Rivera*. IDs, names, URLs, request IDs, and timing values will differ in your account.
 
 ## What you'll do
 

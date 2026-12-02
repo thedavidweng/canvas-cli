@@ -2,7 +2,7 @@
 
 Use this to download every submission attachment for an assignment into an organized local folder, with a manifest that records who submitted what.
 
-> Outputs in the guides were captured from real runs of `canvas-cli` against a Canvas instance for a fictional teaching team. IDs, names, and sizes will differ in your course.
+> Outputs in the guides were captured from real runs of `canvas-cli` against a local Canvas API stub for a fictional teaching team. IDs, names, and sizes will differ in your course.
 
 ## Prerequisites
 

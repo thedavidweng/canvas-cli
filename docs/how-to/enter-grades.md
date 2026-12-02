@@ -2,7 +2,7 @@
 
 Use this to record scores and feedback in Canvas — one student at a time or in bulk from a CSV — with a preview of every write before it happens.
 
-> Outputs in the guides were captured from real runs of `canvas-cli` against a Canvas instance for a fictional teaching team. IDs, names, and scores will differ in your course.
+> Outputs in the guides were captured from real runs of `canvas-cli` against a local Canvas API stub for a fictional teaching team. IDs, names, and scores will differ in your course.
 
 ## Prerequisites
 

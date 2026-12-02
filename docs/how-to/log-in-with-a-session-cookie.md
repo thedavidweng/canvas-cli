@@ -4,7 +4,7 @@ Some schools disable personal access tokens in Canvas. If `canvas auth login` ca
 
 > **Experimental and fallback-only.** Use token auth when your school allows it. A session cookie grants full account access — treat it like a password.
 
-> Outputs in the guides were captured from real runs of `canvas-cli` against a Canvas instance for a fictional student, *Alex Rivera*. IDs, names, and config paths will differ in your account.
+> Outputs in the guides were captured from real runs of `canvas-cli` against a local Canvas API stub for a fictional student, *Alex Rivera*. IDs, names, and config paths will differ in your account.
 
 ## How it works
 

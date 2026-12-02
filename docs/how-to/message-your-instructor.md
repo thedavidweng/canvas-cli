@@ -2,7 +2,7 @@
 
 Use this to ask a question in your Canvas inbox from the terminal, with a preview before anything is sent.
 
-> Outputs in the guides were captured from real runs of `canvas-cli` against a Canvas instance for a fictional student, *Alex Rivera*. IDs, names, and dates will differ in your account.
+> Outputs in the guides were captured from real runs of `canvas-cli` against a local Canvas API stub for a fictional student, *Alex Rivera*. IDs, names, and dates will differ in your account.
 
 ## Prerequisites
 

@@ -42,4 +42,4 @@ For teaching teams:
 - **[Contributing](../CONTRIBUTING.md)** — development setup and guidelines.
 - **[Security](../SECURITY.md)** — reporting vulnerabilities.
 
-All command examples in the tutorials and how-to guides were captured from real runs of the CLI; where an output is environment-specific (request IDs, timing), the article says so.
+The tutorial and how-to command outputs were captured from real CLI runs against a local Canvas API stub, not a live Canvas instance. Environment-specific values such as request IDs and timing will differ.

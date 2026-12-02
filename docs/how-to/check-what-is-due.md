@@ -2,7 +2,7 @@
 
 Use this when you want a fast answer to "what do I need to work on?" — across all courses or scoped to one course — without opening the Canvas web UI.
 
-> Outputs in the guides were captured from real runs of `canvas-cli` against a Canvas instance for a fictional student, *Alex Rivera*. IDs, names, and dates will differ in your account.
+> Outputs in the guides were captured from real runs of `canvas-cli` against a local Canvas API stub for a fictional student, *Alex Rivera*. IDs, names, and dates will differ in your account.
 
 ## Prerequisites
 

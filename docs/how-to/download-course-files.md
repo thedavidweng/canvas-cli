@@ -2,7 +2,7 @@
 
 Use this to pull lecture slides, readings, and assignment sheets onto your machine — one file or the whole course — with a manifest you can script against.
 
-> Outputs in the guides were captured from real runs of `canvas-cli` against a Canvas instance for a fictional student, *Alex Rivera*. IDs, names, and sizes will differ in your account.
+> Outputs in the guides were captured from real runs of `canvas-cli` against a local Canvas API stub for a fictional student, *Alex Rivera*. IDs, names, and sizes will differ in your account.
 
 ## Prerequisites
 
