@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.3](https://github.com/thedavidweng/canvas-cli/compare/v0.5.2...v0.5.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **ci:** upload Go coverage report ([#55](https://github.com/thedavidweng/canvas-cli/issues/55)) ([6aa9f94](https://github.com/thedavidweng/canvas-cli/commit/6aa9f944ce6a9cfdb92be7b742be4084d4156ec6))
+
+
+### Documentation
+
+* clarify guide outputs use local Canvas API stub ([fb0279b](https://github.com/thedavidweng/canvas-cli/commit/fb0279b391886f27874ec02b35e6972e8989dabd))
+
 ## [0.5.2](https://github.com/thedavidweng/canvas-cli/compare/v0.5.1...v0.5.2) (2026-10-28)
 
 
