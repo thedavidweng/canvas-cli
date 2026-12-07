@@ -1,9 +1,13 @@
 package canvas
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func BenchmarkParseLinkHeader(b *testing.B) {
@@ -11,6 +15,35 @@ func BenchmarkParseLinkHeader(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		ParseLinkHeader(header)
+	}
+}
+
+func BenchmarkPaginateInto(b *testing.B) {
+	type item struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	items := make([]item, 100)
+	for i := range items {
+		items[i] = item{ID: fmt.Sprintf("%d", i), Name: "benchmark item"}
+	}
+	payload, err := json.Marshal(items)
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var decoded []item
+		if _, err := paginateInto(context.Background(), client, "/api/v1/items", nil, 0, 100, &decoded); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

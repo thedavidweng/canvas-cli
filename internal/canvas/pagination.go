@@ -19,46 +19,46 @@ type PaginationMeta struct {
 }
 
 // ParseLinkHeader extracts rel=URL pairs from a Canvas Link header.
-// It parses the standard RFC 5988 format: <URL>; rel="next", <URL>; rel="prev"
 // Keys are normalized to lowercase.
 func ParseLinkHeader(header string) map[string]string {
-	links := make(map[string]string)
-	if header == "" {
-		return links
-	}
-
-	parts := strings.SplitSeq(header, ",")
-	for part := range parts {
+	links := make(map[string]string, 4)
+	for rest := header; rest != ""; {
+		part, remaining, found := strings.Cut(rest, ",")
+		if found {
+			rest = remaining
+		} else {
+			rest = ""
+		}
 		part = strings.TrimSpace(part)
-		sections := strings.Split(part, ";")
-		if len(sections) < 2 {
+
+		urlPart, params, ok := strings.Cut(part, ";")
+		if !ok {
 			continue
 		}
-
-		urlPart := strings.TrimSpace(sections[0])
-		if !strings.HasPrefix(urlPart, "<") || !strings.HasSuffix(urlPart, ">") {
+		urlPart = strings.TrimSpace(urlPart)
+		if len(urlPart) < 2 || urlPart[0] != '<' || urlPart[len(urlPart)-1] != '>' {
 			continue
 		}
 		linkURL := urlPart[1 : len(urlPart)-1]
 
-		for _, s := range sections[1:] {
-			s = strings.TrimSpace(s)
-			if after, ok := strings.CutPrefix(s, "rel="); ok {
-				rel := after
+		for params != "" {
+			param, remainingParams, found := strings.Cut(params, ";")
+			if found {
+				params = remainingParams
+			} else {
+				params = ""
+			}
+			param = strings.TrimSpace(param)
+			if rel, ok := strings.CutPrefix(param, "rel="); ok {
 				rel = strings.Trim(rel, `"`)
-				rel = strings.ToLower(rel)
-				links[rel] = linkURL
+				links[strings.ToLower(rel)] = linkURL
 			}
 		}
 	}
-
 	return links
 }
 
-// Paginate auto-paginates a Canvas list endpoint and decodes all items.
-// If limit > 0, it stops after collecting that many items.
-// pageSize controls the per_page query parameter.
-func Paginate[T any](ctx context.Context, client *Client, path string, query url.Values, limit, pageSize int) ([]T, PaginationMeta, error) {
+func paginatePages(ctx context.Context, client *Client, path string, query url.Values, limit, pageSize int, handlePage func(*http.Response) (bool, error)) (PaginationMeta, error) {
 	meta := PaginationMeta{
 		Paginated: true,
 		PageSize:  pageSize,
@@ -72,28 +72,25 @@ func Paginate[T any](ctx context.Context, client *Client, path string, query url
 		query.Set("per_page", fmt.Sprintf("%d", pageSize))
 	}
 
-	var allItems []T
 	currentPath := path
-	var nextAbsoluteURL string // non-empty when following a Canvas Link header
+	var nextAbsoluteURL string
 
 	for {
 		select {
 		case <-ctx.Done():
-			return allItems, meta, ctx.Err()
+			return meta, ctx.Err()
 		default:
 		}
 
 		var resp *http.Response
 		var err error
-
-		// If we have an absolute next URL from a Link header, use DoURL
 		if nextAbsoluteURL != "" {
 			resp, err = client.DoURL(ctx, "GET", nextAbsoluteURL, nil)
 		} else {
 			resp, err = client.Do(ctx, "GET", currentPath, query, nil)
 		}
 		if err != nil {
-			return allItems, meta, fmt.Errorf("pagination request failed: %w", err)
+			return meta, fmt.Errorf("pagination request failed: %w", err)
 		}
 
 		meta.RequestCount++
@@ -105,30 +102,15 @@ func Paginate[T any](ctx context.Context, client *Client, path string, query url
 			}
 			env := NormalizeError(resp, "GET", baseURL)
 			resp.Body.Close()
-			return allItems, meta, fmt.Errorf("api error (status %d): %s", env.Error.Status, env.Error.Message)
+			return meta, fmt.Errorf("api error (status %d): %s", env.Error.Status, env.Error.Message)
 		}
 
-		var pageItems []T
-		decoder := json.NewDecoder(resp.Body)
-		if err := decoder.Decode(&pageItems); err != nil {
-			resp.Body.Close()
-			return allItems, meta, fmt.Errorf("failed to decode page: %w", err)
-		}
+		stop, err := handlePage(resp)
 		resp.Body.Close()
-
-		if limit > 0 {
-			remaining := limit - len(allItems)
-			if remaining <= 0 {
-				break
-			}
-			if len(pageItems) > remaining {
-				pageItems = pageItems[:remaining]
-			}
+		if err != nil {
+			return meta, err
 		}
-
-		allItems = append(allItems, pageItems...)
-
-		if limit > 0 && len(allItems) >= limit {
+		if stop {
 			break
 		}
 
@@ -136,17 +118,14 @@ func Paginate[T any](ctx context.Context, client *Client, path string, query url
 		if linkHeader == "" {
 			break
 		}
-
-		links := ParseLinkHeader(linkHeader)
-		nextURL, ok := links["next"]
-		if !ok || nextURL == "" {
+		nextURL := ParseLinkHeader(linkHeader)["next"]
+		if nextURL == "" {
 			break
 		}
 
-		// Treat the Link URL as opaque. If it's an absolute URL, use DoURL
 		parsed, err := url.Parse(nextURL)
 		if err != nil {
-			return allItems, meta, fmt.Errorf("failed to parse next URL: %w", err)
+			return meta, fmt.Errorf("failed to parse next URL: %w", err)
 		}
 
 		if parsed.Scheme != "" && parsed.Host != "" {
@@ -164,6 +143,33 @@ func Paginate[T any](ctx context.Context, client *Client, path string, query url
 		}
 	}
 
+	return meta, nil
+}
+
+// Paginate auto-paginates a Canvas list endpoint and decodes all items.
+func Paginate[T any](ctx context.Context, client *Client, path string, query url.Values, limit, pageSize int) ([]T, PaginationMeta, error) {
+	var allItems []T
+	meta, err := paginatePages(ctx, client, path, query, limit, pageSize, func(resp *http.Response) (bool, error) {
+		var pageItems []T
+		if err := json.NewDecoder(resp.Body).Decode(&pageItems); err != nil {
+			return false, fmt.Errorf("failed to decode page: %w", err)
+		}
+
+		if limit > 0 {
+			remaining := limit - len(allItems)
+			if remaining <= 0 {
+				return true, nil
+			}
+			if len(pageItems) > remaining {
+				pageItems = pageItems[:remaining]
+			}
+		}
+		allItems = append(allItems, pageItems...)
+		return limit > 0 && len(allItems) >= limit, nil
+	})
+	if err != nil {
+		return allItems, meta, err
+	}
 	meta.TotalItems = len(allItems)
 	return allItems, meta, nil
 }
