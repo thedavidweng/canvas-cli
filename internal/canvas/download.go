@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -88,16 +89,19 @@ func DownloadCourseFiles(ctx context.Context, client *Client, opts DownloadCours
 			safeName = fmt.Sprintf("file_%s", f.ID)
 		}
 		entry.LocalPath = filepath.Join(opts.OutDir, safeName)
-		if _, seen := byPath[entry.LocalPath]; !seen {
-			pathOrder = append(pathOrder, entry.LocalPath)
+		// Group case-insensitively: on the default macOS and Windows
+		// filesystems Notes.txt and notes.txt are the same file.
+		key := strings.ToLower(entry.LocalPath)
+		if _, seen := byPath[key]; !seen {
+			pathOrder = append(pathOrder, key)
 		}
-		byPath[entry.LocalPath] = append(byPath[entry.LocalPath], i)
+		byPath[key] = append(byPath[key], i)
 	}
 
 	sem := make(chan struct{}, conc)
 	var wg sync.WaitGroup
-	for _, localPath := range pathOrder {
-		indexes := byPath[localPath]
+	for _, key := range pathOrder {
+		indexes := byPath[key]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
