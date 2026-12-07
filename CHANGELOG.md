@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.4](https://github.com/thedavidweng/canvas-cli/compare/v0.5.3...v0.5.4) (2026-12-07)
+
+
+### Performance
+
+* **canvas:** skip redundant metadata RTTs and parallelize DownloadCourseFiles ([#68](https://github.com/thedavidweng/canvas-cli/issues/68)) ([c2d599a](https://github.com/thedavidweng/canvas-cli/commit/c2d599a94f26234af3072e5e40732a826beb2628))
+
 ## [0.5.3](https://github.com/thedavidweng/canvas-cli/compare/v0.5.2...v0.5.3) (2026-12-04)
 
 
