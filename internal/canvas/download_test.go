@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -295,5 +297,273 @@ func TestDownloadCourseFiles_PathTraversalSanitized(t *testing.T) {
 	outsidePath := filepath.Join(filepath.Dir(tmpDir), ".bashrc")
 	if _, err := os.Stat(outsidePath); err == nil {
 		t.Errorf("traversal file should not exist at %s", outsidePath)
+	}
+}
+
+func TestDownloadCourseFiles_DirectURL_SkipsMetadata(t *testing.T) {
+	var srv *httptest.Server
+	metadataHits := make(map[string]bool)
+	var mu sync.Mutex
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/courses/42/files":
+			_ = json.NewEncoder(w).Encode([]File{
+				{ID: "101", Filename: "a.txt", Size: 5, URL: srv.URL + "/raw/101"},
+				{ID: "102", Filename: "b.txt", Size: 5, URL: srv.URL + "/raw/102"},
+			})
+		case "/api/v1/files/101", "/api/v1/files/102":
+			mu.Lock()
+			metadataHits[r.URL.Path] = true
+			mu.Unlock()
+			fmt.Fprintf(w, `{"url":"%s/raw/x"}`, srv.URL)
+		case "/raw/101", "/raw/102":
+			_, _ = w.Write([]byte("hello"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	result, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+		CourseID: "42",
+		OutDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("DownloadCourseFiles() error: %v", err)
+	}
+	if result.Downloaded != 2 {
+		t.Errorf("Downloaded = %d, want 2", result.Downloaded)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(metadataHits) != 0 {
+		t.Errorf("metadata endpoints hit %v, want none", metadataHits)
+	}
+}
+
+func TestDownloadCourseFiles_FallbackWhenURLEmpty(t *testing.T) {
+	var srv *httptest.Server
+	metadataHit := false
+	var mu sync.Mutex
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/courses/42/files":
+			_ = json.NewEncoder(w).Encode([]File{
+				{ID: "101", Filename: "a.txt", Size: 5},
+			})
+		case "/api/v1/files/101":
+			mu.Lock()
+			metadataHit = true
+			mu.Unlock()
+			fmt.Fprintf(w, `{"id":"101","url":"%s/raw/101"}`, srv.URL)
+		case "/raw/101":
+			_, _ = w.Write([]byte("hello"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	result, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+		CourseID: "42",
+		OutDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("DownloadCourseFiles() error: %v", err)
+	}
+	if result.Downloaded != 1 {
+		t.Errorf("Downloaded = %d, want 1", result.Downloaded)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !metadataHit {
+		t.Error("metadata endpoint not hit, want fallback for empty URL")
+	}
+}
+
+func TestDownloadCourseFiles_Concurrency(t *testing.T) {
+	var srv *httptest.Server
+	var inFlight, maxInFlight int64
+	var mu sync.Mutex
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/courses/42/files":
+			var files []File
+			for i := 0; i < 8; i++ {
+				files = append(files, File{
+					ID:       fmt.Sprintf("%d", i),
+					Filename: fmt.Sprintf("f%d.txt", i),
+					URL:      srv.URL + "/raw/" + fmt.Sprintf("%d", i),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(files)
+		default:
+			if !hasPrefix(r.URL.Path, "/raw/") {
+				http.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			inFlight++
+			if inFlight > maxInFlight {
+				maxInFlight = inFlight
+			}
+			mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+			_, _ = w.Write([]byte("x"))
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	result, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+		CourseID:    "42",
+		OutDir:      t.TempDir(),
+		Concurrency: 3,
+	})
+	if err != nil {
+		t.Fatalf("DownloadCourseFiles() error: %v", err)
+	}
+	if result.Downloaded != 8 {
+		t.Errorf("Downloaded = %d, want 8", result.Downloaded)
+	}
+	for i, e := range result.Entries {
+		want := fmt.Sprintf("f%d.txt", i)
+		if e.Filename != want {
+			t.Errorf("entries[%d].Filename = %q, want %q (deterministic order)", i, e.Filename, want)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxInFlight > 3 {
+		t.Errorf("maxInFlight = %d, want <= 3", maxInFlight)
+	}
+	if maxInFlight < 2 {
+		t.Errorf("maxInFlight = %d, want concurrency > 1", maxInFlight)
+	}
+}
+
+func hasPrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
+}
+
+func BenchmarkDownloadCourseFiles(b *testing.B) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/courses/42/files" {
+			var files []File
+			for i := 0; i < 50; i++ {
+				files = append(files, File{
+					ID:       fmt.Sprintf("%d", i),
+					Filename: fmt.Sprintf("f%d.txt", i),
+					URL:      srv.URL + "/raw/" + fmt.Sprintf("%d", i),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(files)
+			return
+		}
+		time.Sleep(time.Millisecond)
+		_, _ = w.Write([]byte("0123456789"))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		outDir := b.TempDir()
+		if _, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+			CourseID: "42",
+			OutDir:   outDir,
+		}); err != nil {
+			b.Fatalf("DownloadCourseFiles() error: %v", err)
+		}
+	}
+}
+
+func TestDownloadCourseFiles_SameNameFilesDoNotRace(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/courses/42/files":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]File{
+				{ID: "1", Filename: "notes.txt", URL: srv.URL + "/raw/1"},
+				{ID: "2", Filename: "notes.txt", URL: srv.URL + "/raw/2"},
+			})
+		case "/raw/1":
+			time.Sleep(50 * time.Millisecond)
+			_, _ = w.Write([]byte("ABCDEFGH"))
+		case "/raw/2":
+			_, _ = w.Write([]byte("xy"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+
+	t.Run("no-overwrite keeps the first file", func(t *testing.T) {
+		dir := t.TempDir()
+		result, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+			CourseID: "42", OutDir: dir, NoOverwrite: true, Concurrency: 4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := result.Entries[1].DownloadStatus; got != "skipped" {
+			t.Fatalf("second same-name entry status = %q, want skipped", got)
+		}
+		data, _ := os.ReadFile(filepath.Join(dir, "notes.txt"))
+		if string(data) != "ABCDEFGH" {
+			t.Fatalf("content = %q, want ABCDEFGH", data)
+		}
+	})
+
+	t.Run("overwrite writes entries in listing order", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+			CourseID: "42", OutDir: dir, Concurrency: 4,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(filepath.Join(dir, "notes.txt"))
+		if string(data) != "xy" {
+			t.Fatalf("content = %q, want xy (last entry, not interleaved)", data)
+		}
+	})
+}
+
+func TestDownloadURL_SameHostRetries(t *testing.T) {
+	var calls int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 1)
+
+	var buf strings.Builder
+	if err := DownloadURL(context.Background(), c, srv.URL+"/files/1/download?verifier=x", &buf); err != nil {
+		t.Fatalf("DownloadURL: %v", err)
+	}
+	if buf.String() != "ok" || calls != 2 {
+		t.Fatalf("body=%q calls=%d, want ok after one retry", buf.String(), calls)
 	}
 }

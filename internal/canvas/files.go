@@ -2,24 +2,15 @@ package canvas
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 )
 
 // GetFile returns metadata for a single file by ID.
 func GetFile(ctx context.Context, client *Client, fileID string) (File, error) {
-	var file File
-	_, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/files/%s", fileID),
-		DecodeInto: &file,
-	})
-	if err != nil {
-		return file, fmt.Errorf("get file %s: %w", fileID, err)
-	}
-	return file, nil
+	return Get[File](ctx, client, fmt.Sprintf("/api/v1/files/%s", fileID))
 }
 
 // ListFiles returns all files for a course.
@@ -29,64 +20,55 @@ func ListFiles(ctx context.Context, client *Client, courseID string, query url.V
 	if query == nil {
 		query = url.Values{}
 	}
-
-	var files []File
-	meta, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/files", courseID),
-		Query:      query,
-		Paginate:   true,
-		PageSize:   100,
-		DecodeInto: &files,
-	})
-	if err != nil {
-		return nil, meta.Pagination, fmt.Errorf("list files for course %s: %w", courseID, err)
-	}
-
-	return files, meta.Pagination, nil
+	return List[File](ctx, client, fmt.Sprintf("/api/v1/courses/%s/files", courseID), query, 100)
 }
 
-// DownloadFile downloads a file by its ID into the provided writer.
-// It first fetches the file metadata from GET /api/v1/files/{fileID} to obtain
-// the download URL, then streams the file content into w.
-func DownloadFile(ctx context.Context, client *Client, fileID string, w io.Writer) error {
-	resp, err := client.Do(ctx, "GET", fmt.Sprintf("/api/v1/files/%s", fileID), nil, nil)
+// DownloadURL streams the content at rawURL into w.
+func DownloadURL(ctx context.Context, client *Client, rawURL string, w io.Writer) error {
+	if rawURL == "" {
+		return fmt.Errorf("download URL is empty")
+	}
+	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("get file metadata %s: %w", fileID, err)
+		return fmt.Errorf("parse file URL: %w", err)
+	}
+
+	// Same-host URLs go through Do so they keep the retry policy for 429,
+	// rate-limited 403 and 5xx responses; other hosts use DoURL, which does
+	// not send Canvas credentials.
+	var resp *http.Response
+	if parsed.IsAbs() && !urlHostMatches(client.baseURL, rawURL) {
+		resp, err = client.DoURL(ctx, "GET", rawURL, nil)
+	} else {
+		resp, err = client.Do(ctx, "GET", parsed.Path, parsed.Query(), nil)
+	}
+	if err != nil {
+		return fmt.Errorf("download file: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("get file metadata %s: status %d", fileID, resp.StatusCode)
+		return fmt.Errorf("download file: status %d", resp.StatusCode)
 	}
 
-	var file File
-	if err := json.NewDecoder(resp.Body).Decode(&file); err != nil {
-		return fmt.Errorf("decode file metadata %s: %w", fileID, err)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		return fmt.Errorf("write file content: %w", err)
 	}
+	return nil
+}
 
+// DownloadFile downloads a file by its ID into w by fetching its metadata
+// and delegating to DownloadURL.
+func DownloadFile(ctx context.Context, client *Client, fileID string, w io.Writer) error {
+	file, err := GetFile(ctx, client, fileID)
+	if err != nil {
+		return err
+	}
 	if file.URL == "" {
 		return fmt.Errorf("file %s: download URL is empty", fileID)
 	}
-
-	parsed, err := url.Parse(file.URL)
-	if err != nil {
-		return fmt.Errorf("parse file URL %s: %w", fileID, err)
+	if err := DownloadURL(ctx, client, file.URL, w); err != nil {
+		return fmt.Errorf("file %s: %w", fileID, err)
 	}
-
-	dlResp, err := client.Do(ctx, "GET", parsed.Path, parsed.Query(), nil)
-	if err != nil {
-		return fmt.Errorf("download file %s: %w", fileID, err)
-	}
-	defer dlResp.Body.Close()
-
-	if dlResp.StatusCode >= 400 {
-		return fmt.Errorf("download file %s: status %d", fileID, dlResp.StatusCode)
-	}
-
-	if _, err := io.Copy(w, dlResp.Body); err != nil {
-		return fmt.Errorf("write file content %s: %w", fileID, err)
-	}
-
 	return nil
 }
