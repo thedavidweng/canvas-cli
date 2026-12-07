@@ -68,8 +68,12 @@ func DownloadCourseFiles(ctx context.Context, client *Client, opts DownloadCours
 		return nil, fmt.Errorf("create output directory: %w", err)
 	}
 
-	sem := make(chan struct{}, conc)
-	var wg sync.WaitGroup
+	// Files from different Canvas folders can share a name and so map to the
+	// same local path. Entries that share a path run sequentially, in listing
+	// order, inside one worker so they never write the same file at once and
+	// NoOverwrite sees the earlier download, as in the serial loop.
+	var pathOrder []string
+	byPath := make(map[string][]int)
 	for i := range files {
 		f := &files[i]
 		entry := &entries[i]
@@ -84,40 +88,32 @@ func DownloadCourseFiles(ctx context.Context, client *Client, opts DownloadCours
 			safeName = fmt.Sprintf("file_%s", f.ID)
 		}
 		entry.LocalPath = filepath.Join(opts.OutDir, safeName)
-
-		if opts.NoOverwrite {
-			if _, statErr := os.Stat(entry.LocalPath); statErr == nil {
-				entry.DownloadStatus = "skipped"
-				continue
-			}
+		if _, seen := byPath[entry.LocalPath]; !seen {
+			pathOrder = append(pathOrder, entry.LocalPath)
 		}
+		byPath[entry.LocalPath] = append(byPath[entry.LocalPath], i)
+	}
 
+	sem := make(chan struct{}, conc)
+	var wg sync.WaitGroup
+	for _, localPath := range pathOrder {
+		indexes := byPath[localPath]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				for _, i := range indexes {
+					entries[i].DownloadStatus = "error"
+					entries[i].Error = ctx.Err().Error()
+				}
+				return
+			}
 			defer func() { <-sem }()
-
-			outFile, createErr := os.Create(entry.LocalPath)
-			if createErr != nil {
-				entry.DownloadStatus = "error"
-				entry.Error = createErr.Error()
-				return
+			for _, i := range indexes {
+				downloadCourseFile(ctx, client, &files[i], &entries[i], opts.NoOverwrite)
 			}
-			defer outFile.Close()
-
-			var dlErr error
-			if f.URL != "" {
-				dlErr = DownloadURL(ctx, client, f.URL, outFile)
-			} else {
-				dlErr = DownloadFile(ctx, client, f.ID, outFile)
-			}
-			if dlErr != nil {
-				entry.DownloadStatus = "error"
-				entry.Error = dlErr.Error()
-				return
-			}
-			entry.DownloadStatus = "ok"
 		}()
 	}
 	wg.Wait()
@@ -159,4 +155,41 @@ func DownloadCourseFiles(ctx context.Context, client *Client, opts DownloadCours
 	}
 
 	return result, nil
+}
+
+// downloadCourseFile downloads one listed file into entry.LocalPath and
+// records the outcome on entry.
+func downloadCourseFile(ctx context.Context, client *Client, f *File, entry *FileManifestEntry, noOverwrite bool) {
+	if noOverwrite {
+		if _, statErr := os.Stat(entry.LocalPath); statErr == nil {
+			entry.DownloadStatus = "skipped"
+			return
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		entry.DownloadStatus = "error"
+		entry.Error = err.Error()
+		return
+	}
+
+	outFile, createErr := os.Create(entry.LocalPath)
+	if createErr != nil {
+		entry.DownloadStatus = "error"
+		entry.Error = createErr.Error()
+		return
+	}
+	defer outFile.Close()
+
+	var dlErr error
+	if f.URL != "" {
+		dlErr = DownloadURL(ctx, client, f.URL, outFile)
+	} else {
+		dlErr = DownloadFile(ctx, client, f.ID, outFile)
+	}
+	if dlErr != nil {
+		entry.DownloadStatus = "error"
+		entry.Error = dlErr.Error()
+		return
+	}
+	entry.DownloadStatus = "ok"
 }

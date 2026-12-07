@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -484,5 +485,85 @@ func BenchmarkDownloadCourseFiles(b *testing.B) {
 		}); err != nil {
 			b.Fatalf("DownloadCourseFiles() error: %v", err)
 		}
+	}
+}
+
+func TestDownloadCourseFiles_SameNameFilesDoNotRace(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/courses/42/files":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]File{
+				{ID: "1", Filename: "notes.txt", URL: srv.URL + "/raw/1"},
+				{ID: "2", Filename: "notes.txt", URL: srv.URL + "/raw/2"},
+			})
+		case "/raw/1":
+			time.Sleep(50 * time.Millisecond)
+			_, _ = w.Write([]byte("ABCDEFGH"))
+		case "/raw/2":
+			_, _ = w.Write([]byte("xy"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+
+	t.Run("no-overwrite keeps the first file", func(t *testing.T) {
+		dir := t.TempDir()
+		result, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+			CourseID: "42", OutDir: dir, NoOverwrite: true, Concurrency: 4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := result.Entries[1].DownloadStatus; got != "skipped" {
+			t.Fatalf("second same-name entry status = %q, want skipped", got)
+		}
+		data, _ := os.ReadFile(filepath.Join(dir, "notes.txt"))
+		if string(data) != "ABCDEFGH" {
+			t.Fatalf("content = %q, want ABCDEFGH", data)
+		}
+	})
+
+	t.Run("overwrite writes entries in listing order", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := DownloadCourseFiles(context.Background(), c, DownloadCourseFilesOptions{
+			CourseID: "42", OutDir: dir, Concurrency: 4,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(filepath.Join(dir, "notes.txt"))
+		if string(data) != "xy" {
+			t.Fatalf("content = %q, want xy (last entry, not interleaved)", data)
+		}
+	})
+}
+
+func TestDownloadURL_SameHostRetries(t *testing.T) {
+	var calls int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 1)
+
+	var buf strings.Builder
+	if err := DownloadURL(context.Background(), c, srv.URL+"/files/1/download?verifier=x", &buf); err != nil {
+		t.Fatalf("DownloadURL: %v", err)
+	}
+	if buf.String() != "ok" || calls != 2 {
+		t.Fatalf("body=%q calls=%d, want ok after one retry", buf.String(), calls)
 	}
 }
