@@ -18,12 +18,13 @@ canvas courses export-context --course COURSE_ID --out context.json --since 2026
 | `--out` | string | stdout | Output file path |
 | `--include` | string | all | Comma-separated list of sections to include |
 | `--since` | string | (none) | Only include items updated after this date (ISO 8601) |
+| `--concurrency` | int | 4 | Max concurrent API requests (clamped to 1-8; 1 = sequential) |
 | `--download-files` | string | (none) | Directory to download file attachments into |
 | `--json` | bool | false | Wrap in standard JSON envelope |
 
 ## Sections and API calls
 
-The command fetches sections in this order. Each section is isolated — a failure in one section does not abort others.
+The command fetches sections concurrently (`course` first). Each section is isolated — a failure in one section does not abort others.
 
 | Section | API endpoint | Notes |
 |---|---|---|
@@ -91,5 +92,5 @@ When `--json` is NOT used, the raw export JSON (without envelope) is written to 
 
 ## Concurrency and Pagination
 
-- **Concurrency**: The command defaults to a concurrency of 1. It may be configurable to a very small value, but Canvas's official rate-limiting guidelines recommend single-concurrent clients for safety.
+- **Concurrency**: `--concurrency` (default 4, clamped to [1, 8]) bounds the number of in-flight API requests; 1 means sequential. The `course` section is fetched first so broken auth (401) aborts on the first request. Remaining sections fan out across a bounded semaphore, as do per-page body fetches and per-module item fetches. On a 401 the shared child context is canceled, aborting in-flight and pending requests. Output ordering is deterministic regardless of completion order. The pages-from-modules fallback waits for the modules section to complete before extracting page URLs.
 - **Pagination**: The implementation MUST strictly follow Canvas official pagination rules. Always inspect the `Link` header, and treat returned link URLs as opaque absolute URLs (do not attempt to parse or construct the next page URL manually).
