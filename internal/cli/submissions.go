@@ -503,6 +503,10 @@ func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.
 		return fmt.Errorf("create file: %w", err)
 	}
 	tempPath := f.Name()
+	mode := os.FileMode(0o644)
+	if info, statErr := os.Stat(localPath); statErr == nil {
+		mode = info.Mode().Perm()
+	}
 	completed := false
 	defer func() {
 		if !completed {
@@ -510,6 +514,9 @@ func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.
 			_ = os.Remove(tempPath)
 		}
 	}()
+	if err := f.Chmod(mode); err != nil {
+		return fmt.Errorf("set file permissions: %w", err)
+	}
 
 	if err := canvas.DownloadURL(ctx, client, att.URL, f); err != nil {
 		return fmt.Errorf("download attachment %s: %w", att.ID, err)

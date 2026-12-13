@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -540,6 +541,29 @@ func TestDownloadAttachment_LongFilename(t *testing.T) {
 	}
 	if string(content) != "data" {
 		t.Errorf("content = %q, want %q", content, "data")
+	}
+}
+
+func TestDownloadAttachment_FileMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("data"))
+	}))
+	t.Cleanup(server.Close)
+
+	att := &canvas.Attachment{ID: "100", Filename: "essay.txt", URL: server.URL + "/file"}
+	localPath := filepath.Join(t.TempDir(), "500_essay.txt")
+	if err := downloadAttachment(context.Background(), canvas.NewClient(server.URL, "tok", "dev", 0, 0), att, localPath); err != nil {
+		t.Fatalf("downloadAttachment: %v", err)
+	}
+	info, err := os.Stat(localPath)
+	if err != nil {
+		t.Fatalf("stat downloaded file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Errorf("file mode = %o, want %o", got, 0o644)
 	}
 }
 
