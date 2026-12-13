@@ -19,7 +19,6 @@ import (
 	"github.com/thedavidweng/canvas-cli/internal/output"
 )
 
-// allExportSections lists every section the export-context command can fetch.
 var allExportSections = []string{
 	"course", "tabs", "modules", "assignments", "assignment_groups",
 	"files", "folders", "pages", "announcements", "discussions",
@@ -27,14 +26,12 @@ var allExportSections = []string{
 	"submissions", "grades",
 }
 
-// ExportContextOpts controls which sections to fetch and filtering behavior.
 type ExportContextOpts struct {
 	Include     []string
 	Since       string
 	Concurrency int
 }
 
-// ExportMeta holds metadata about the export run.
 type ExportMeta struct {
 	GeneratedAt       string   `json:"generated_at"`
 	CourseID          string   `json:"course_id"`
@@ -46,7 +43,6 @@ type ExportMeta struct {
 	DurationMS        int64    `json:"duration_ms"`
 }
 
-// ExportResult is the top-level JSON shape for the export.
 type ExportResult struct {
 	Course           any        `json:"course,omitempty"`
 	Tabs             []any      `json:"tabs,omitempty"`
@@ -68,7 +64,6 @@ type ExportResult struct {
 	ExportMeta       ExportMeta `json:"_export_meta"`
 }
 
-// authError is used to distinguish 401 errors that should abort the export.
 type authError struct {
 	msg string
 }
@@ -80,7 +75,6 @@ func isAuthError(err error) bool {
 	return ok
 }
 
-// exportExitCode returns 0 if all sections succeeded, 8 if any failed.
 func exportExitCode(result *ExportResult) int {
 	if len(result.ExportMeta.SectionsFailed) > 0 {
 		return 8
@@ -88,7 +82,6 @@ func exportExitCode(result *ExportResult) int {
 	return 0
 }
 
-// filterSince filters a slice of items by the updated_at field.
 func filterSince(items []any, since time.Time) []any {
 	if since.IsZero() {
 		return items
@@ -140,8 +133,7 @@ func releaseSem(sem chan struct{}) {
 	}
 }
 
-// fetchListRaw fetches a paginated list endpoint, following Link headers as
-// opaque absolute URLs. sem bounds in-flight requests when non-nil.
+// fetchListRaw fetches a paginated list endpoint; sem bounds in-flight requests when non-nil.
 func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, pageSize int, sem chan struct{}) (items []any, requestCount int, err error) {
 	if query == nil {
 		query = url.Values{}
@@ -204,7 +196,6 @@ func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query
 	return allItems, reqCount, nil
 }
 
-// fetchSingleRaw fetches a single resource and returns it as map[string]any.
 func fetchSingleRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, sem chan struct{}) (item map[string]any, requestCount int, err error) {
 	if err := acquireSem(ctx, sem); err != nil {
 		return nil, 0, err
@@ -229,7 +220,6 @@ func fetchSingleRaw(ctx context.Context, client *canvas.Client, path string, que
 	return item, 1, nil
 }
 
-// classifyStatusCode returns an authError for 401, or a generic error.
 func classifyStatusCode(status int) error {
 	if status == 401 {
 		return &authError{msg: "API error: status 401"}
@@ -237,7 +227,6 @@ func classifyStatusCode(status int) error {
 	return fmt.Errorf("api error: status %d", status)
 }
 
-// classifyError inspects an error and returns an authError for 401s.
 func classifyError(err error) error {
 	if err == nil {
 		return nil
@@ -356,7 +345,6 @@ func findSpec(name string) *listSectionSpec {
 	return nil
 }
 
-// fetchListSection fetches one uniform list section per its spec.
 func fetchListSection(ctx context.Context, client *canvas.Client, spec *listSectionSpec, courseID string, since time.Time, sem chan struct{}) (items []any, reqCount int, err error) {
 	var query url.Values
 	if spec.query != nil {
@@ -398,7 +386,6 @@ func clampConcurrency(n int) int {
 	return n
 }
 
-// ExportContext fetches multiple Canvas API endpoints and returns an aggregated result.
 func ExportContext(ctx context.Context, client *canvas.Client, courseID string, opts ExportContextOpts) (*ExportResult, error) {
 	start := time.Now()
 
@@ -406,6 +393,17 @@ func ExportContext(ctx context.Context, client *canvas.Client, courseID string, 
 	if len(sections) == 0 {
 		sections = allExportSections
 	}
+	// Dedupe while preserving order: duplicate sections would double-fetch and
+	// double-close the modulesDone channel.
+	seen := make(map[string]bool, len(sections))
+	deduped := make([]string, 0, len(sections))
+	for _, s := range sections {
+		if !seen[s] {
+			seen[s] = true
+			deduped = append(deduped, s)
+		}
+	}
+	sections = deduped
 
 	var sinceTime time.Time
 	if opts.Since != "" {
@@ -622,6 +620,9 @@ func fetchPagesSection(ctx context.Context, client *canvas.Client, courseID stri
 	pages, reqCount, err := fetchListRaw(ctx, client, coursePath(courseID, "/pages"), nil, 100, state.sem)
 	state.reqCount.Add(int64(reqCount))
 	if err != nil {
+		if isAuthError(classifyError(err)) {
+			return classifyError(err)
+		}
 		<-state.modulesDone
 		if len(state.modules) > 0 {
 			return fetchPagesFromModules(ctx, client, courseID, since, state, slot)

@@ -1743,3 +1743,44 @@ func BenchmarkExportContext(b *testing.B) {
 		})
 	}
 }
+
+func TestExportContext_DuplicateSectionsNoPanic(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	setupExportMock(mock)
+
+	cfg := &config.ResolvedConfig{BaseURL: mock.URL(), Token: "test-token", Profile: "default"}
+	result, err := ExportContext(context.Background(), canvas.NewClient(cfg.BaseURL, cfg.Token, "dev", 0, 0), "1", ExportContextOpts{
+		Include: []string{"modules", "modules", "pages", "pages"},
+	})
+	if err != nil {
+		t.Fatalf("ExportContext with duplicate sections failed: %v", err)
+	}
+	if len(result.ExportMeta.SectionsRequested) != 2 {
+		t.Errorf("expected duplicate sections deduped to 2, got %v", result.ExportMeta.SectionsRequested)
+	}
+	if len(result.Modules) != 2 {
+		t.Errorf("expected 2 modules, got %d", len(result.Modules))
+	}
+}
+
+func TestExportContext_Pages401DoesNotFallBack(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	setupExportMock(mock)
+
+	mock.On("GET", "/api/v1/courses/1/pages", 401, map[string]any{
+		"errors": []map[string]any{{"message": "unauthorized"}},
+	})
+
+	cfg := &config.ResolvedConfig{BaseURL: mock.URL(), Token: "test-token", Profile: "default"}
+	_, err := ExportContext(context.Background(), canvas.NewClient(cfg.BaseURL, cfg.Token, "dev", 0, 0), "1", ExportContextOpts{
+		Include: []string{"pages", "modules"},
+	})
+	if err == nil {
+		t.Fatal("expected auth error when pages list returns 401, got nil")
+	}
+	if !isAuthError(err) {
+		t.Errorf("expected authError, got %T: %v", err, err)
+	}
+}
