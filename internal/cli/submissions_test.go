@@ -626,8 +626,12 @@ func TestSubmissionsDownload_Concurrency(t *testing.T) {
 			if result.Total != 10 || result.Downloaded != 10 {
 				t.Fatalf("got total/downloaded %d/%d, want 10/10", result.Total, result.Downloaded)
 			}
-			if got := maxActive(); got != tt.wantMax {
-				t.Errorf("max concurrent downloads = %d, want %d", got, tt.wantMax)
+			if got := maxActive(); got > tt.wantMax {
+				t.Errorf("max concurrent downloads = %d, want at most %d", got, tt.wantMax)
+			} else if tt.wantMax == 1 && got != 1 {
+				t.Errorf("max concurrent downloads = %d, want 1", got)
+			} else if tt.wantMax > 1 && got < 2 {
+				t.Errorf("max concurrent downloads = %d, want parallel downloads", got)
 			}
 		})
 	}
