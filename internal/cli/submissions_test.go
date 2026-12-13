@@ -482,6 +482,46 @@ func TestSubmissionsDownload_PartialFailure(t *testing.T) {
 	}
 }
 
+func TestSubmissionsDownload_FailedDownloadPreservesExistingFile(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/assignments/10/submissions", 200, []map[string]any{
+		{
+			"id": "501", "user_id": "43", "assignment_id": "10",
+			"workflow_state": "submitted",
+			"user":           map[string]any{"id": "43", "name": "Bob Jones", "sortable_name": "Jones, Bob"},
+			"attachments": []map[string]any{
+				{"id": "102", "filename": "report.docx", "url": mock.URL() + "/files/102/download", "size": 12},
+			},
+		},
+	})
+	mock.On("GET", "/files/102/download", 500, map[string]any{"error": "server error"})
+
+	outDir := t.TempDir()
+	existingPath := filepath.Join(outDir, "10", "Jones, Bob_43", "501_report.docx")
+	if err := os.MkdirAll(filepath.Dir(existingPath), 0o755); err != nil {
+		t.Fatalf("create existing directory: %v", err)
+	}
+	if err := os.WriteFile(existingPath, []byte("original"), 0o644); err != nil {
+		t.Fatalf("write existing file: %v", err)
+	}
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	_, err := DownloadSubmissions(context.Background(), client, "1", "10", outDir, DownloadOptions{})
+	if err == nil {
+		t.Fatal("expected download error")
+	}
+
+	content, readErr := os.ReadFile(existingPath)
+	if readErr != nil {
+		t.Fatalf("existing file was removed: %v", readErr)
+	}
+	if string(content) != "original" {
+		t.Errorf("existing file content = %q, want %q", content, "original")
+	}
+}
+
 func TestDownloadAttachment_LongFilename(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("data"))

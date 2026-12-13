@@ -517,9 +517,6 @@ func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close file: %w", err)
 	}
-	if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove existing file: %w", err)
-	}
 	if err := os.Rename(tempPath, localPath); err != nil {
 		return fmt.Errorf("move downloaded file: %w", err)
 	}
