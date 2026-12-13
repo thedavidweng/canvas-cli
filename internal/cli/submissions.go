@@ -498,7 +498,7 @@ func writeSubmissionManifests(assignDir string, entries []ManifestEntry) (string
 }
 
 func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.Attachment, localPath string) error {
-	f, err := os.CreateTemp(filepath.Dir(localPath), "."+filepath.Base(localPath)+".tmp-*")
+	f, err := os.CreateTemp(filepath.Dir(localPath), ".canvas-download-*")
 	if err != nil {
 		return fmt.Errorf("create file: %w", err)
 	}

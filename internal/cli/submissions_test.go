@@ -482,6 +482,27 @@ func TestSubmissionsDownload_PartialFailure(t *testing.T) {
 	}
 }
 
+func TestDownloadAttachment_LongFilename(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("data"))
+	}))
+	t.Cleanup(server.Close)
+
+	filename := strings.Repeat("a", 240) + ".txt"
+	att := &canvas.Attachment{ID: "100", Filename: filename, URL: server.URL + "/file"}
+	localPath := filepath.Join(t.TempDir(), "500_"+filename)
+	if err := downloadAttachment(context.Background(), canvas.NewClient(server.URL, "tok", "dev", 0, 0), att, localPath); err != nil {
+		t.Fatalf("downloadAttachment with long filename: %v", err)
+	}
+	content, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatalf("read downloaded file: %v", err)
+	}
+	if string(content) != "data" {
+		t.Errorf("content = %q, want %q", content, "data")
+	}
+}
+
 func TestSubmissionsDownload_Concurrency(t *testing.T) {
 	tests := []struct {
 		name        string
