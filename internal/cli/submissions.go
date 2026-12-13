@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -500,37 +498,16 @@ func writeSubmissionManifests(assignDir string, entries []ManifestEntry) (string
 }
 
 func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.Attachment, localPath string) error {
-	parsed, err := url.Parse(att.URL)
-	if err != nil {
-		return fmt.Errorf("parse attachment URL: %w", err)
-	}
-	var resp *http.Response
-	if parsed.IsAbs() {
-		resp, err = client.DoURL(ctx, "GET", att.URL, nil)
-	} else {
-		query := parsed.Query()
-		if len(query) == 0 {
-			query = nil
-		}
-		resp, err = client.Do(ctx, "GET", parsed.Path, query, nil)
-	}
-	if err != nil {
-		return fmt.Errorf("download attachment %s: %w", att.ID, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("download attachment %s: status %d", att.ID, resp.StatusCode)
-	}
-
 	f, err := os.Create(localPath)
 	if err != nil {
 		return fmt.Errorf("create file: %w", err)
 	}
-	defer f.Close()
-
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		return fmt.Errorf("write file: %w", err)
+	if err := canvas.DownloadURL(ctx, client, att.URL, f); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("download attachment %s: %w", att.ID, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close file: %w", err)
 	}
 	return nil
 }

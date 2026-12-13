@@ -582,6 +582,47 @@ func TestSubmissionsDownload_CollidingAttachmentsSerialized(t *testing.T) {
 	}
 }
 
+func TestSubmissionsDownload_AbsoluteURLRetries(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/courses/1/assignments/10/submissions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id": "500", "user_id": "42", "assignment_id": "10",
+					"workflow_state": "submitted",
+					"user":           map[string]any{"id": "42", "name": "Alice Smith", "sortable_name": "Smith, Alice"},
+					"attachments": []map[string]any{
+						{"id": "100", "filename": "essay.txt", "url": fmt.Sprintf("http://%s/files/100/download", r.Host), "size": 5},
+					},
+				},
+			})
+		case "/files/100/download":
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("first"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := canvas.NewClient(server.URL, "tok", "dev", 0, 1)
+
+	result, err := DownloadSubmissions(context.Background(), client, "1", "10", t.TempDir(), DownloadOptions{})
+	if err != nil {
+		t.Fatalf("DownloadSubmissions: %v", err)
+	}
+	if result.Downloaded != 1 {
+		t.Errorf("Downloaded = %d, want 1", result.Downloaded)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("download attempts = %d, want 2", got)
+	}
+}
+
 func TestSubmissionsDownload_ManifestOrderDeterministic(t *testing.T) {
 	server, _ := newSubmissionDownloadServer(t, 6, 5*time.Millisecond)
 	client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
