@@ -498,16 +498,31 @@ func writeSubmissionManifests(assignDir string, entries []ManifestEntry) (string
 }
 
 func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.Attachment, localPath string) error {
-	f, err := os.Create(localPath)
+	f, err := os.CreateTemp(filepath.Dir(localPath), "."+filepath.Base(localPath)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create file: %w", err)
 	}
+	tempPath := f.Name()
+	completed := false
+	defer func() {
+		if !completed {
+			_ = f.Close()
+			_ = os.Remove(tempPath)
+		}
+	}()
+
 	if err := canvas.DownloadURL(ctx, client, att.URL, f); err != nil {
-		_ = f.Close()
 		return fmt.Errorf("download attachment %s: %w", att.ID, err)
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close file: %w", err)
 	}
+	if err := os.Remove(localPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove existing file: %w", err)
+	}
+	if err := os.Rename(tempPath, localPath); err != nil {
+		return fmt.Errorf("move downloaded file: %w", err)
+	}
+	completed = true
 	return nil
 }

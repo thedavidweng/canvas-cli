@@ -451,6 +451,11 @@ func TestSubmissionsDownload_PartialFailure(t *testing.T) {
 		t.Errorf("successful file content = %q, want %q", content, "hello world")
 	}
 
+	failedPath := filepath.Join(outDir, "10", "Jones, Bob_43", "501_report.docx")
+	if _, statErr := os.Stat(failedPath); !os.IsNotExist(statErr) {
+		t.Errorf("failed download should not leave a file at %s", failedPath)
+	}
+
 	// Manifest should have both entries with different statuses
 	manifestPath := filepath.Join(outDir, "10", "manifest.json")
 	manifestData, _ := os.ReadFile(manifestPath)
