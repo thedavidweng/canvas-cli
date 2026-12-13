@@ -1,13 +1,14 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -16,7 +17,6 @@ import (
 	"github.com/thedavidweng/canvas-cli/internal/safety"
 )
 
-// DownloadResult holds the outcome of a submissions download operation.
 type DownloadResult struct {
 	Total        int    `json:"total"`
 	Downloaded   int    `json:"downloaded"`
@@ -24,12 +24,11 @@ type DownloadResult struct {
 	ManifestPath string `json:"manifest_path"`
 }
 
-// DownloadOptions controls submission download behavior.
 type DownloadOptions struct {
 	NoOverwrite bool
+	Concurrency int
 }
 
-// PartialFailureError is returned when some file downloads fail but others succeed.
 type PartialFailureError struct {
 	Result *DownloadResult
 	Errors []error
@@ -39,12 +38,10 @@ func (e *PartialFailureError) Error() string {
 	return fmt.Sprintf("%d of %d downloads failed", e.Result.Failed, e.Result.Total)
 }
 
-// ExitCode returns 8, matching the partial-failure exit code contract.
 func (e *PartialFailureError) ExitCode() int {
 	return output.CodePartialFailure
 }
 
-// ManifestEntry represents a single file entry in the download manifest.
 type ManifestEntry struct {
 	SubmissionID   string `json:"submission_id"`
 	UserID         string `json:"user_id"`
@@ -59,7 +56,6 @@ type ManifestEntry struct {
 	Error          string `json:"error,omitempty"`
 }
 
-// NewSubmissionsCmd returns the `submissions` parent command.
 func NewSubmissionsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "submissions",
@@ -80,15 +76,15 @@ func newSubmissionsListCmd() *cobra.Command {
 		Use:   "list",
 		Short: "List submissions for an assignment",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
+			client, err := getClientFromContext(cmd.Context())
+			if err != nil {
+				return err
 			}
+			cfg := GetConfig(cmd.Context())
+			jsonMode := isJSONMode(cmd)
 
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
 			if courseID == "" {
 				return fmt.Errorf("--course is required")
 			}
@@ -96,46 +92,30 @@ func newSubmissionsListCmd() *cobra.Command {
 				return fmt.Errorf("--assignment is required")
 			}
 
-			client := newClientFromCfg(cfg)
 			submissions, _, err := canvas.ListSubmissions(cmd.Context(), client, courseID, assignmentID, &canvas.RequestOptions{})
 			if err != nil {
-				if jsonMode {
-					env := output.NewError(&canvas.ErrorInfo{
-						Code:     "CANVAS_API_ERROR",
-						Message:  err.Error(),
-						Category: "api",
-					}, "submissions.list")
-					return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-				}
-				return err
+				return writeError(cmd.OutOrStdout(), cfg, err, "submissions.list", jsonMode)
 			}
 
-			if jsonMode {
-				env := output.NewSuccess(submissions, "submissions.list", canvas.Meta{
-					Profile: cfg.Profile,
-					BaseURL: cfg.BaseURL,
-				})
-				return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-			}
-
-			w := cmd.OutOrStdout()
-			for i := range submissions {
-				sub := &submissions[i]
-				userName := ""
-				if sub.User != nil {
-					userName = sub.User.Name
+			return writeOutput(cmd.OutOrStdout(), cfg, submissions, "submissions.list", jsonMode, func(w io.Writer) error {
+				for i := range submissions {
+					sub := &submissions[i]
+					userName := ""
+					if sub.User != nil {
+						userName = sub.User.Name
+					}
+					scoreStr := ""
+					if sub.Score != nil {
+						scoreStr = fmt.Sprintf("%g", *sub.Score)
+					}
+					submittedStr := ""
+					if sub.SubmittedAt != nil {
+						submittedStr = *sub.SubmittedAt
+					}
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", sub.ID, userName, sub.WorkflowState, scoreStr, submittedStr)
 				}
-				scoreStr := ""
-				if sub.Score != nil {
-					scoreStr = fmt.Sprintf("%g", *sub.Score)
-				}
-				submittedStr := ""
-				if sub.SubmittedAt != nil {
-					submittedStr = *sub.SubmittedAt
-				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", sub.ID, userName, sub.WorkflowState, scoreStr, submittedStr)
-			}
-			return nil
+				return nil
+			})
 		},
 	}
 	cmd.Flags().String("course", "", "course ID (required)")
@@ -149,15 +129,16 @@ func newSubmissionsGetCmd() *cobra.Command {
 		Use:   "get",
 		Short: "Get a submission for a specific user and assignment",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
+			client, err := getClientFromContext(cmd.Context())
+			if err != nil {
+				return err
 			}
+			cfg := GetConfig(cmd.Context())
+			jsonMode := isJSONMode(cmd)
 
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
 			userID, _ := cmd.Flags().GetString("user")
-
 			if courseID == "" {
 				return fmt.Errorf("--course is required")
 			}
@@ -168,47 +149,29 @@ func newSubmissionsGetCmd() *cobra.Command {
 				return fmt.Errorf("--user is required")
 			}
 
-			jsonMode, _ := cmd.Flags().GetBool("json")
-			client := newClientFromCfg(cfg)
-
 			sub, err := canvas.GetSubmission(cmd.Context(), client, courseID, assignmentID, userID)
 			if err != nil {
-				if jsonMode {
-					env := output.NewError(&canvas.ErrorInfo{
-						Code:     "CANVAS_API_ERROR",
-						Message:  err.Error(),
-						Category: "api",
-					}, "submissions.get")
-					return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
+				return writeError(cmd.OutOrStdout(), cfg, err, "submissions.get", jsonMode)
+			}
+
+			return writeOutput(cmd.OutOrStdout(), cfg, sub, "submissions.get", jsonMode, func(w io.Writer) error {
+				fmt.Fprintf(w, "ID:             %s\n", sub.ID)
+				fmt.Fprintf(w, "User ID:        %s\n", sub.UserID)
+				fmt.Fprintf(w, "Assignment ID:  %s\n", sub.AssignmentID)
+				fmt.Fprintf(w, "State:          %s\n", sub.WorkflowState)
+				if sub.SubmittedAt != nil {
+					fmt.Fprintf(w, "Submitted At:   %s\n", *sub.SubmittedAt)
 				}
-				return err
-			}
-
-			if jsonMode {
-				env := output.NewSuccess(sub, "submissions.get", canvas.Meta{
-					Profile: cfg.Profile,
-					BaseURL: cfg.BaseURL,
-				})
-				return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-			}
-
-			w := cmd.OutOrStdout()
-			fmt.Fprintf(w, "ID:             %s\n", sub.ID)
-			fmt.Fprintf(w, "User ID:        %s\n", sub.UserID)
-			fmt.Fprintf(w, "Assignment ID:  %s\n", sub.AssignmentID)
-			fmt.Fprintf(w, "State:          %s\n", sub.WorkflowState)
-			if sub.SubmittedAt != nil {
-				fmt.Fprintf(w, "Submitted At:   %s\n", *sub.SubmittedAt)
-			}
-			if sub.Score != nil {
-				fmt.Fprintf(w, "Score:          %g\n", *sub.Score)
-			}
-			if sub.Grade != nil {
-				fmt.Fprintf(w, "Grade:          %s\n", *sub.Grade)
-			}
-			fmt.Fprintf(w, "Late:           %t\n", sub.Late)
-			fmt.Fprintf(w, "Missing:        %t\n", sub.Missing)
-			return nil
+				if sub.Score != nil {
+					fmt.Fprintf(w, "Score:          %g\n", *sub.Score)
+				}
+				if sub.Grade != nil {
+					fmt.Fprintf(w, "Grade:          %s\n", *sub.Grade)
+				}
+				fmt.Fprintf(w, "Late:           %t\n", sub.Late)
+				fmt.Fprintf(w, "Missing:        %t\n", sub.Missing)
+				return nil
+			})
 		},
 	}
 	cmd.Flags().String("course", "", "course ID (required)")
@@ -223,17 +186,17 @@ func newSubmissionsDownloadCmd() *cobra.Command {
 		Use:   "download",
 		Short: "Download submission files for an assignment",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
+			client, err := getClientFromContext(cmd.Context())
+			if err != nil {
+				return err
 			}
+			cfg := GetConfig(cmd.Context())
+			jsonMode := isJSONMode(cmd)
 
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
 			outDir, _ := cmd.Flags().GetString("out")
 			noOverwrite, _ := cmd.Flags().GetBool("no-overwrite")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
 			if courseID == "" {
 				return fmt.Errorf("--course is required")
 			}
@@ -244,32 +207,24 @@ func newSubmissionsDownloadCmd() *cobra.Command {
 				return fmt.Errorf("--out is required")
 			}
 
-			client := newClientFromCfg(cfg)
 			result, err := DownloadSubmissions(cmd.Context(), client, courseID, assignmentID, outDir, DownloadOptions{
 				NoOverwrite: noOverwrite,
 			})
 
 			if jsonMode {
-				meta := canvas.Meta{Profile: cfg.Profile, BaseURL: cfg.BaseURL}
 				if pfErr, ok := err.(*PartialFailureError); ok {
-					meta.Warnings = []string{pfErr.Error()}
+					meta := canvas.Meta{Profile: cfg.Profile, BaseURL: cfg.BaseURL, Warnings: []string{pfErr.Error()}}
 					env := output.NewSuccess(result, "submissions.download", meta)
 					return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
 				}
 				if err != nil {
-					env := output.NewError(&canvas.ErrorInfo{
-						Code:     "CANVAS_API_ERROR",
-						Message:  err.Error(),
-						Category: "api",
-					}, "submissions.download")
-					return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
+					return writeError(cmd.OutOrStdout(), cfg, err, "submissions.download", jsonMode)
 				}
-				env := output.NewSuccess(result, "submissions.download", meta)
-				return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
+				return writeOutput(cmd.OutOrStdout(), cfg, result, "submissions.download", jsonMode)
 			}
 
-			w := cmd.OutOrStdout()
 			if result != nil {
+				w := cmd.OutOrStdout()
 				fmt.Fprintf(w, "Downloaded %d/%d files\n", result.Downloaded, result.Total)
 				if result.Failed > 0 {
 					fmt.Fprintf(w, "%d failures (see manifest for details)\n", result.Failed)
@@ -360,19 +315,27 @@ func newSubmissionsCommentCmd() *cobra.Command {
 	return cmd
 }
 
-// DownloadSubmissions downloads all submission attachments for an assignment.
-// It lists submissions, downloads each attachment into a deterministic directory
-// structure, and writes manifest.json and manifest.ndjson.
+type submissionDownloadJob struct {
+	index     int
+	att       *canvas.Attachment
+	localDir  string
+	localPath string
+	waitFor   <-chan struct{}
+}
+
 func DownloadSubmissions(ctx context.Context, client *canvas.Client, courseID, assignmentID, outDir string, opts DownloadOptions) (*DownloadResult, error) {
 	submissions, _, err := canvas.ListSubmissions(ctx, client, courseID, assignmentID, &canvas.RequestOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list submissions: %w", err)
 	}
 
-	result := &DownloadResult{}
-	var entries []ManifestEntry
-	var failures []error
-
+	total := 0
+	for i := range submissions {
+		total += len(submissions[i].Attachments)
+	}
+	entries := make([]ManifestEntry, total)
+	jobs := make([]submissionDownloadJob, 0, total)
+	jobIndex := 0
 	for i := range submissions {
 		sub := &submissions[i]
 		sortableName := "unknown"
@@ -386,9 +349,9 @@ func DownloadSubmissions(ctx context.Context, client *canvas.Client, courseID, a
 
 		for j := range sub.Attachments {
 			att := &sub.Attachments[j]
-			result.Total++
-
-			entry := ManifestEntry{
+			localDir := filepath.Join(outDir, assignmentID, sortableName+"_"+sub.UserID)
+			localPath := filepath.Join(localDir, sub.ID+"_"+att.Filename)
+			entries[jobIndex] = ManifestEntry{
 				SubmissionID: sub.ID,
 				UserID:       sub.UserID,
 				UserName:     userName,
@@ -396,45 +359,92 @@ func DownloadSubmissions(ctx context.Context, client *canvas.Client, courseID, a
 				AttachmentID: att.ID,
 				Filename:     att.Filename,
 				OriginalURL:  att.URL,
+				LocalPath:    localPath,
 				Size:         att.Size,
 			}
+			jobs = append(jobs, submissionDownloadJob{
+				index:     jobIndex,
+				att:       att,
+				localDir:  localDir,
+				localPath: localPath,
+			})
+			jobIndex++
+		}
+	}
 
-			dirName := sortableName + "_" + sub.UserID
-			localDir := filepath.Join(outDir, assignmentID, dirName)
-			localFilename := sub.ID + "_" + att.Filename
-			localPath := filepath.Join(localDir, localFilename)
-			entry.LocalPath = localPath
+	concurrency := opts.Concurrency
+	if concurrency == 0 {
+		concurrency = 4
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > 8 {
+		concurrency = 8
+	}
 
+	done := make([]chan struct{}, len(jobs))
+	for i := range done {
+		done[i] = make(chan struct{})
+	}
+	lastJobByPath := make(map[string]int, len(jobs))
+	for i := range jobs {
+		if previous, ok := lastJobByPath[jobs[i].localPath]; ok {
+			jobs[i].waitFor = done[previous]
+		}
+		lastJobByPath[jobs[i].localPath] = i
+	}
+
+	jobErrors := make([]error, len(jobs))
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for i := range jobs {
+		job := jobs[i]
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if job.waitFor != nil {
+				<-job.waitFor
+			}
+			defer close(done[job.index])
+
+			entry := &entries[job.index]
 			if opts.NoOverwrite {
-				if _, statErr := os.Stat(localPath); statErr == nil {
+				if _, statErr := os.Stat(job.localPath); statErr == nil {
 					entry.DownloadStatus = "skipped"
-					entries = append(entries, entry)
-					result.Downloaded++
-					continue
+					return
 				}
 			}
 
-			if mkErr := os.MkdirAll(localDir, 0o755); mkErr != nil {
+			if mkErr := os.MkdirAll(job.localDir, 0o755); mkErr != nil {
 				entry.DownloadStatus = "error"
 				entry.Error = mkErr.Error()
-				entries = append(entries, entry)
-				failures = append(failures, mkErr)
-				result.Failed++
-				continue
+				jobErrors[job.index] = mkErr
+				return
 			}
 
-			if dlErr := downloadAttachment(ctx, client, att, localPath); dlErr != nil {
+			if dlErr := downloadAttachment(ctx, client, job.att, job.localPath); dlErr != nil {
 				entry.DownloadStatus = "error"
 				entry.Error = dlErr.Error()
-				entries = append(entries, entry)
-				failures = append(failures, dlErr)
-				result.Failed++
-				continue
+				jobErrors[job.index] = dlErr
+				return
 			}
-
 			entry.DownloadStatus = "ok"
-			entries = append(entries, entry)
+		}()
+	}
+	wg.Wait()
+
+	result := &DownloadResult{Total: len(entries)}
+	failures := make([]error, 0)
+	for i := range entries {
+		switch entries[i].DownloadStatus {
+		case "ok", "skipped":
 			result.Downloaded++
+		case "error":
+			result.Failed++
+			failures = append(failures, jobErrors[i])
 		}
 	}
 
@@ -442,68 +452,88 @@ func DownloadSubmissions(ctx context.Context, client *canvas.Client, courseID, a
 	if mkErr := os.MkdirAll(assignDir, 0o755); mkErr != nil {
 		return result, fmt.Errorf("create assignment directory: %w", mkErr)
 	}
-
-	manifestJSONPath := filepath.Join(assignDir, "manifest.json")
-	jsonData, jsonErr := json.MarshalIndent(entries, "", "  ")
-	if jsonErr != nil {
-		return result, fmt.Errorf("marshal manifest: %w", jsonErr)
+	manifestPath, manifestErr := writeSubmissionManifests(assignDir, entries)
+	if manifestErr != nil {
+		return result, manifestErr
 	}
-	if writeErr := os.WriteFile(manifestJSONPath, jsonData, 0o644); writeErr != nil {
-		return result, fmt.Errorf("write manifest.json: %w", writeErr)
-	}
-	result.ManifestPath = manifestJSONPath
-
-	manifestNDJSONPath := filepath.Join(assignDir, "manifest.ndjson")
-	ndjsonFile, ndErr := os.Create(manifestNDJSONPath)
-	if ndErr != nil {
-		return result, fmt.Errorf("create manifest.ndjson: %w", ndErr)
-	}
-	defer ndjsonFile.Close()
-	enc := json.NewEncoder(ndjsonFile)
-	for i := range entries {
-		if encErr := enc.Encode(&entries[i]); encErr != nil {
-			return result, fmt.Errorf("encode manifest.ndjson entry: %w", encErr)
-		}
-	}
+	result.ManifestPath = manifestPath
 
 	if result.Failed > 0 {
 		return result, &PartialFailureError{Result: result, Errors: failures}
 	}
-
 	return result, nil
 }
 
-// downloadAttachment downloads a single attachment to a local file path.
+func writeSubmissionManifests(assignDir string, entries []ManifestEntry) (string, error) {
+	manifestJSONPath := filepath.Join(assignDir, "manifest.json")
+	jsonData, jsonErr := json.MarshalIndent(entries, "", "  ")
+	if jsonErr != nil {
+		return "", fmt.Errorf("marshal manifest: %w", jsonErr)
+	}
+	if writeErr := os.WriteFile(manifestJSONPath, jsonData, 0o644); writeErr != nil {
+		return "", fmt.Errorf("write manifest.json: %w", writeErr)
+	}
+
+	manifestNDJSONPath := filepath.Join(assignDir, "manifest.ndjson")
+	ndjsonFile, ndErr := os.Create(manifestNDJSONPath)
+	if ndErr != nil {
+		return "", fmt.Errorf("create manifest.ndjson: %w", ndErr)
+	}
+	writer := bufio.NewWriter(ndjsonFile)
+	enc := json.NewEncoder(writer)
+	for i := range entries {
+		if encErr := enc.Encode(&entries[i]); encErr != nil {
+			_ = ndjsonFile.Close()
+			return "", fmt.Errorf("encode manifest.ndjson entry: %w", encErr)
+		}
+	}
+	if flushErr := writer.Flush(); flushErr != nil {
+		_ = ndjsonFile.Close()
+		return "", fmt.Errorf("flush manifest.ndjson: %w", flushErr)
+	}
+	if closeErr := ndjsonFile.Close(); closeErr != nil {
+		return "", fmt.Errorf("close manifest.ndjson: %w", closeErr)
+	}
+	return manifestJSONPath, nil
+}
+
 func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.Attachment, localPath string) error {
-	parsed, err := url.Parse(att.URL)
+	targetDir := filepath.Dir(localPath)
+	stagingDir, err := os.MkdirTemp(targetDir, ".canvas-download-")
 	if err != nil {
-		return fmt.Errorf("parse attachment URL: %w", err)
+		return fmt.Errorf("create staging directory: %w", err)
 	}
+	defer func() {
+		_ = os.Remove(stagingDir)
+	}()
 
-	query := parsed.Query()
-	if len(query) == 0 {
-		query = nil
-	}
-
-	resp, err := client.Do(ctx, "GET", parsed.Path, query, nil)
-	if err != nil {
-		return fmt.Errorf("download attachment %s: %w", att.ID, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("download attachment %s: status %d", att.ID, resp.StatusCode)
-	}
-
-	f, err := os.Create(localPath)
+	tempPath := filepath.Join(stagingDir, "attachment")
+	f, err := os.OpenFile(tempPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return fmt.Errorf("create file: %w", err)
 	}
-	defer f.Close()
-
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		return fmt.Errorf("write file: %w", err)
+	completed := false
+	defer func() {
+		if !completed {
+			_ = f.Close()
+			_ = os.Remove(tempPath)
+		}
+	}()
+	if info, statErr := os.Stat(localPath); statErr == nil {
+		if err := f.Chmod(info.Mode().Perm()); err != nil {
+			return fmt.Errorf("set file permissions: %w", err)
+		}
 	}
 
+	if err := canvas.DownloadURL(ctx, client, att.URL, f); err != nil {
+		return fmt.Errorf("download attachment %s: %w", att.ID, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close file: %w", err)
+	}
+	if err := os.Rename(tempPath, localPath); err != nil {
+		return fmt.Errorf("move downloaded file: %w", err)
+	}
+	completed = true
 	return nil
 }

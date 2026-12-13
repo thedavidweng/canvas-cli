@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thedavidweng/canvas-cli/internal/canvas"
 	"github.com/thedavidweng/canvas-cli/internal/config"
@@ -446,6 +453,11 @@ func TestSubmissionsDownload_PartialFailure(t *testing.T) {
 		t.Errorf("successful file content = %q, want %q", content, "hello world")
 	}
 
+	failedPath := filepath.Join(outDir, "10", "Jones, Bob_43", "501_report.docx")
+	if _, statErr := os.Stat(failedPath); !os.IsNotExist(statErr) {
+		t.Errorf("failed download should not leave a file at %s", failedPath)
+	}
+
 	// Manifest should have both entries with different statuses
 	manifestPath := filepath.Join(outDir, "10", "manifest.json")
 	manifestData, _ := os.ReadFile(manifestPath)
@@ -470,6 +482,398 @@ func TestSubmissionsDownload_PartialFailure(t *testing.T) {
 	if errCount != 1 {
 		t.Errorf("manifest error entries = %d, want 1", errCount)
 	}
+}
+
+func TestSubmissionsDownload_FailedDownloadPreservesExistingFile(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/assignments/10/submissions", 200, []map[string]any{
+		{
+			"id": "501", "user_id": "43", "assignment_id": "10",
+			"workflow_state": "submitted",
+			"user":           map[string]any{"id": "43", "name": "Bob Jones", "sortable_name": "Jones, Bob"},
+			"attachments": []map[string]any{
+				{"id": "102", "filename": "report.docx", "url": mock.URL() + "/files/102/download", "size": 12},
+			},
+		},
+	})
+	mock.On("GET", "/files/102/download", 500, map[string]any{"error": "server error"})
+
+	outDir := t.TempDir()
+	existingPath := filepath.Join(outDir, "10", "Jones, Bob_43", "501_report.docx")
+	if err := os.MkdirAll(filepath.Dir(existingPath), 0o755); err != nil {
+		t.Fatalf("create existing directory: %v", err)
+	}
+	if err := os.WriteFile(existingPath, []byte("original"), 0o644); err != nil {
+		t.Fatalf("write existing file: %v", err)
+	}
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	_, err := DownloadSubmissions(context.Background(), client, "1", "10", outDir, DownloadOptions{})
+	if err == nil {
+		t.Fatal("expected download error")
+	}
+
+	content, readErr := os.ReadFile(existingPath)
+	if readErr != nil {
+		t.Fatalf("existing file was removed: %v", readErr)
+	}
+	if string(content) != "original" {
+		t.Errorf("existing file content = %q, want %q", content, "original")
+	}
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(existingPath)
+		if statErr != nil {
+			t.Fatalf("stat existing file: %v", statErr)
+		}
+		if got := info.Mode().Perm(); got != 0o644 {
+			t.Errorf("existing file mode = %o, want %o", got, 0o644)
+		}
+	}
+}
+
+func TestDownloadAttachment_LongFilename(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("data"))
+	}))
+	t.Cleanup(server.Close)
+
+	filename := strings.Repeat("a", 240) + ".txt"
+	att := &canvas.Attachment{ID: "100", Filename: filename, URL: server.URL + "/file"}
+	localPath := filepath.Join(t.TempDir(), "500_"+filename)
+	if err := downloadAttachment(context.Background(), canvas.NewClient(server.URL, "tok", "dev", 0, 0), att, localPath); err != nil {
+		t.Fatalf("downloadAttachment with long filename: %v", err)
+	}
+	content, err := os.ReadFile(localPath)
+	if err != nil {
+		t.Fatalf("read downloaded file: %v", err)
+	}
+	if string(content) != "data" {
+		t.Errorf("content = %q, want %q", content, "data")
+	}
+}
+
+func TestDownloadAttachment_FileMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("data"))
+	}))
+	t.Cleanup(server.Close)
+
+	att := &canvas.Attachment{ID: "100", Filename: "essay.txt", URL: server.URL + "/file"}
+	localPath := filepath.Join(t.TempDir(), "500_essay.txt")
+	if err := downloadAttachment(context.Background(), canvas.NewClient(server.URL, "tok", "dev", 0, 0), att, localPath); err != nil {
+		t.Fatalf("downloadAttachment: %v", err)
+	}
+	info, err := os.Stat(localPath)
+	if err != nil {
+		t.Fatalf("stat downloaded file: %v", err)
+	}
+	probePath := filepath.Join(t.TempDir(), "probe")
+	probe, err := os.OpenFile(probePath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		t.Fatalf("create permission probe: %v", err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatalf("close permission probe: %v", err)
+	}
+	probeInfo, err := os.Stat(probePath)
+	if err != nil {
+		t.Fatalf("stat permission probe: %v", err)
+	}
+	if got, want := info.Mode().Perm(), probeInfo.Mode().Perm(); got != want {
+		t.Errorf("file mode = %o, want %o", got, want)
+	}
+
+	if err := os.Chmod(localPath, 0o600); err != nil {
+		t.Fatalf("chmod first download: %v", err)
+	}
+	if err := downloadAttachment(context.Background(), canvas.NewClient(server.URL, "tok", "dev", 0, 0), att, localPath); err != nil {
+		t.Fatalf("replace existing download: %v", err)
+	}
+	info, err = os.Stat(localPath)
+	if err != nil {
+		t.Fatalf("stat replacement: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("replacement mode = %o, want %o", got, 0o600)
+	}
+}
+
+func TestSubmissionsDownload_Concurrency(t *testing.T) {
+	tests := []struct {
+		name        string
+		concurrency int
+		wantMax     int32
+	}{
+		{name: "default", concurrency: 0, wantMax: 4},
+		{name: "explicit", concurrency: 3, wantMax: 3},
+		{name: "upper clamp", concurrency: 99, wantMax: 8},
+		{name: "lower clamp", concurrency: -2, wantMax: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, maxActive := newSubmissionDownloadServer(t, 10, 30*time.Millisecond, tt.wantMax)
+			client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
+
+			result, err := DownloadSubmissions(context.Background(), client, "1", "10", t.TempDir(), DownloadOptions{Concurrency: tt.concurrency})
+			if err != nil {
+				t.Fatalf("DownloadSubmissions: %v", err)
+			}
+			if result.Total != 10 || result.Downloaded != 10 {
+				t.Fatalf("got total/downloaded %d/%d, want 10/10", result.Total, result.Downloaded)
+			}
+			if got := maxActive(); got != tt.wantMax {
+				t.Errorf("max concurrent downloads = %d, want %d", got, tt.wantMax)
+			}
+		})
+	}
+}
+
+func TestSubmissionsDownload_CollidingAttachmentsSerialized(t *testing.T) {
+	tests := []struct {
+		name         string
+		noOverwrite  bool
+		wantContent  string
+		wantStatuses []string
+	}{
+		{name: "overwrite keeps later attachment", noOverwrite: false, wantContent: "second", wantStatuses: []string{"ok", "ok"}},
+		{name: "no-overwrite skips later attachment", noOverwrite: true, wantContent: "first", wantStatuses: []string{"ok", "skipped"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/courses/1/assignments/10/submissions":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"id": "500", "user_id": "42", "assignment_id": "10",
+							"workflow_state": "submitted",
+							"user":           map[string]any{"id": "42", "name": "Alice Smith", "sortable_name": "Smith, Alice"},
+							"attachments": []map[string]any{
+								{"id": "100", "filename": "essay.txt", "url": fmt.Sprintf("http://%s/files/100/download", r.Host), "size": 5},
+								{"id": "101", "filename": "essay.txt", "url": fmt.Sprintf("http://%s/files/101/download", r.Host), "size": 6},
+							},
+						},
+					})
+				case "/files/100/download":
+					time.Sleep(50 * time.Millisecond)
+					_, _ = w.Write([]byte("first"))
+				case "/files/101/download":
+					_, _ = w.Write([]byte("second"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
+			outDir := t.TempDir()
+
+			_, err := DownloadSubmissions(context.Background(), client, "1", "10", outDir, DownloadOptions{NoOverwrite: tt.noOverwrite, Concurrency: 2})
+			if err != nil {
+				t.Fatalf("DownloadSubmissions: %v", err)
+			}
+
+			content, err := os.ReadFile(filepath.Join(outDir, "10", "Smith, Alice_42", "500_essay.txt"))
+			if err != nil {
+				t.Fatalf("read downloaded file: %v", err)
+			}
+			if string(content) != tt.wantContent {
+				t.Errorf("downloaded content = %q, want %q", content, tt.wantContent)
+			}
+
+			manifestData, err := os.ReadFile(filepath.Join(outDir, "10", "manifest.json"))
+			if err != nil {
+				t.Fatalf("read manifest.json: %v", err)
+			}
+			var entries []ManifestEntry
+			if err := json.Unmarshal(manifestData, &entries); err != nil {
+				t.Fatalf("parse manifest.json: %v", err)
+			}
+			if len(entries) != len(tt.wantStatuses) {
+				t.Fatalf("manifest has %d entries, want %d", len(entries), len(tt.wantStatuses))
+			}
+			for i, wantStatus := range tt.wantStatuses {
+				if entries[i].DownloadStatus != wantStatus {
+					t.Errorf("entry[%d].DownloadStatus = %q, want %q", i, entries[i].DownloadStatus, wantStatus)
+				}
+			}
+		})
+	}
+}
+
+func TestSubmissionsDownload_AbsoluteURLRetries(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/courses/1/assignments/10/submissions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id": "500", "user_id": "42", "assignment_id": "10",
+					"workflow_state": "submitted",
+					"user":           map[string]any{"id": "42", "name": "Alice Smith", "sortable_name": "Smith, Alice"},
+					"attachments": []map[string]any{
+						{"id": "100", "filename": "essay.txt", "url": fmt.Sprintf("http://%s/files/100/download", r.Host), "size": 5},
+					},
+				},
+			})
+		case "/files/100/download":
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("first"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := canvas.NewClient(server.URL, "tok", "dev", 0, 1)
+
+	result, err := DownloadSubmissions(context.Background(), client, "1", "10", t.TempDir(), DownloadOptions{})
+	if err != nil {
+		t.Fatalf("DownloadSubmissions: %v", err)
+	}
+	if result.Downloaded != 1 {
+		t.Errorf("Downloaded = %d, want 1", result.Downloaded)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("download attempts = %d, want 2", got)
+	}
+}
+
+func TestSubmissionsDownload_ManifestOrderDeterministic(t *testing.T) {
+	server, _ := newSubmissionDownloadServer(t, 6, 5*time.Millisecond, 0)
+	client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
+	outDir := t.TempDir()
+
+	_, err := DownloadSubmissions(context.Background(), client, "1", "10", outDir, DownloadOptions{Concurrency: 6})
+	if err != nil {
+		t.Fatalf("DownloadSubmissions: %v", err)
+	}
+
+	manifestData, err := os.ReadFile(filepath.Join(outDir, "10", "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var entries []ManifestEntry
+	if err := json.Unmarshal(manifestData, &entries); err != nil {
+		t.Fatalf("parse manifest.json: %v", err)
+	}
+	if len(entries) != 6 {
+		t.Fatalf("manifest has %d entries, want 6", len(entries))
+	}
+	for i, entry := range entries {
+		wantID := fmt.Sprintf("%03d", 100+i)
+		if entry.AttachmentID != wantID {
+			t.Errorf("entry[%d].AttachmentID = %q, want %q", i, entry.AttachmentID, wantID)
+		}
+	}
+}
+
+func BenchmarkDownloadSubmissions(b *testing.B) {
+	for _, concurrency := range []int{1, 4} {
+		b.Run(fmt.Sprintf("concurrency%d", concurrency), func(b *testing.B) {
+			server, _ := newSubmissionDownloadServer(b, 12, 2*time.Millisecond, 0)
+			client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
+			outDir := b.TempDir()
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := DownloadSubmissions(context.Background(), client, "1", "10", outDir, DownloadOptions{Concurrency: concurrency}); err != nil {
+					b.Fatalf("DownloadSubmissions: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func newSubmissionDownloadServer(tb testing.TB, attachmentCount int, delay time.Duration, barrier int32) (server *httptest.Server, maxActiveFunc func() int32) {
+	tb.Helper()
+	var active, maxActive atomic.Int32
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(gate) })
+	}
+	arrivals := make(chan struct{}, attachmentCount)
+	if barrier <= 0 {
+		release()
+	} else {
+		go func() {
+			for i := int32(0); i < barrier; i++ {
+				<-arrivals
+			}
+			release()
+		}()
+		go func() {
+			time.Sleep(2 * time.Second)
+			release()
+		}()
+	}
+
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/courses/1/assignments/10/submissions" {
+			submissions := make([]map[string]any, 0, attachmentCount)
+			for i := 0; i < attachmentCount; i++ {
+				userID := fmt.Sprintf("%d", 40+i)
+				attachmentID := fmt.Sprintf("%03d", 100+i)
+				submissions = append(submissions, map[string]any{
+					"id":             fmt.Sprintf("%03d", 500+i),
+					"user_id":        userID,
+					"assignment_id":  "10",
+					"workflow_state": "submitted",
+					"user": map[string]any{
+						"id":            userID,
+						"name":          fmt.Sprintf("User %d", i),
+						"sortable_name": fmt.Sprintf("User, %d", i),
+					},
+					"attachments": []map[string]any{
+						{
+							"id":       attachmentID,
+							"filename": fmt.Sprintf("file%d.txt", i),
+							"url":      fmt.Sprintf("http://%s/files/%s/download", r.Host, attachmentID),
+							"size":     4,
+						},
+					},
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(submissions)
+			return
+		}
+
+		if strings.HasPrefix(r.URL.Path, "/files/") {
+			current := active.Add(1)
+			for {
+				maxSeen := maxActive.Load()
+				if current <= maxSeen || maxActive.CompareAndSwap(maxSeen, current) {
+					break
+				}
+			}
+			if barrier > 0 {
+				arrivals <- struct{}{}
+				<-gate
+			}
+			time.Sleep(delay)
+			active.Add(-1)
+			_, _ = w.Write([]byte("data"))
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	tb.Cleanup(server.Close)
+
+	maxActiveFunc = maxActive.Load
+	return server, maxActiveFunc
 }
 
 // --- PartialFailureError.Error() ---
