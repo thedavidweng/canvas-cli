@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -616,7 +617,7 @@ func TestSubmissionsDownload_Concurrency(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server, maxActive := newSubmissionDownloadServer(t, 10, 30*time.Millisecond)
+			server, maxActive := newSubmissionDownloadServer(t, 10, 30*time.Millisecond, tt.wantMax)
 			client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
 
 			result, err := DownloadSubmissions(context.Background(), client, "1", "10", t.TempDir(), DownloadOptions{Concurrency: tt.concurrency})
@@ -626,12 +627,8 @@ func TestSubmissionsDownload_Concurrency(t *testing.T) {
 			if result.Total != 10 || result.Downloaded != 10 {
 				t.Fatalf("got total/downloaded %d/%d, want 10/10", result.Total, result.Downloaded)
 			}
-			if got := maxActive(); got > tt.wantMax {
-				t.Errorf("max concurrent downloads = %d, want at most %d", got, tt.wantMax)
-			} else if tt.wantMax == 1 && got != 1 {
-				t.Errorf("max concurrent downloads = %d, want 1", got)
-			} else if tt.wantMax > 1 && got < 2 {
-				t.Errorf("max concurrent downloads = %d, want parallel downloads", got)
+			if got := maxActive(); got != tt.wantMax {
+				t.Errorf("max concurrent downloads = %d, want %d", got, tt.wantMax)
 			}
 		})
 	}
@@ -753,7 +750,7 @@ func TestSubmissionsDownload_AbsoluteURLRetries(t *testing.T) {
 }
 
 func TestSubmissionsDownload_ManifestOrderDeterministic(t *testing.T) {
-	server, _ := newSubmissionDownloadServer(t, 6, 5*time.Millisecond)
+	server, _ := newSubmissionDownloadServer(t, 6, 5*time.Millisecond, 0)
 	client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
 	outDir := t.TempDir()
 
@@ -784,7 +781,7 @@ func TestSubmissionsDownload_ManifestOrderDeterministic(t *testing.T) {
 func BenchmarkDownloadSubmissions(b *testing.B) {
 	for _, concurrency := range []int{1, 4} {
 		b.Run(fmt.Sprintf("concurrency%d", concurrency), func(b *testing.B) {
-			server, _ := newSubmissionDownloadServer(b, 12, 2*time.Millisecond)
+			server, _ := newSubmissionDownloadServer(b, 12, 2*time.Millisecond, 0)
 			client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
 			outDir := b.TempDir()
 
@@ -798,9 +795,29 @@ func BenchmarkDownloadSubmissions(b *testing.B) {
 	}
 }
 
-func newSubmissionDownloadServer(tb testing.TB, attachmentCount int, delay time.Duration) (server *httptest.Server, maxActiveFunc func() int32) {
+func newSubmissionDownloadServer(tb testing.TB, attachmentCount int, delay time.Duration, barrier int32) (server *httptest.Server, maxActiveFunc func() int32) {
 	tb.Helper()
 	var active, maxActive atomic.Int32
+	gate := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(gate) })
+	}
+	arrivals := make(chan struct{}, attachmentCount)
+	if barrier <= 0 {
+		release()
+	} else {
+		go func() {
+			for i := int32(0); i < barrier; i++ {
+				<-arrivals
+			}
+			release()
+		}()
+		go func() {
+			time.Sleep(2 * time.Second)
+			release()
+		}()
+	}
 
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/courses/1/assignments/10/submissions" {
@@ -840,6 +857,10 @@ func newSubmissionDownloadServer(tb testing.TB, attachmentCount int, delay time.
 				if current <= maxSeen || maxActive.CompareAndSwap(maxSeen, current) {
 					break
 				}
+			}
+			if barrier > 0 {
+				arrivals <- struct{}{}
+				<-gate
 			}
 			time.Sleep(delay)
 			active.Add(-1)
