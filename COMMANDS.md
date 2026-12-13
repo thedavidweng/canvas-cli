@@ -98,6 +98,7 @@ canvas courses export-context --course 123 --out context.json
 canvas courses export-context --course 123 --json
 canvas courses export-context --course 123 --include "course,assignments,modules"
 canvas courses export-context --course 123 --since "2026-01-01T00:00:00Z"
+canvas courses export-context --course 123 --concurrency 8
 ```
 
 ### modules

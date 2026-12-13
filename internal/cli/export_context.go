@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -15,7 +19,6 @@ import (
 	"github.com/thedavidweng/canvas-cli/internal/output"
 )
 
-// allExportSections lists every section the export-context command can fetch.
 var allExportSections = []string{
 	"course", "tabs", "modules", "assignments", "assignment_groups",
 	"files", "folders", "pages", "announcements", "discussions",
@@ -23,13 +26,12 @@ var allExportSections = []string{
 	"submissions", "grades",
 }
 
-// ExportContextOpts controls which sections to fetch and filtering behavior.
 type ExportContextOpts struct {
-	Include []string
-	Since   string
+	Include     []string
+	Since       string
+	Concurrency int
 }
 
-// ExportMeta holds metadata about the export run.
 type ExportMeta struct {
 	GeneratedAt       string   `json:"generated_at"`
 	CourseID          string   `json:"course_id"`
@@ -41,7 +43,6 @@ type ExportMeta struct {
 	DurationMS        int64    `json:"duration_ms"`
 }
 
-// ExportResult is the top-level JSON shape for the export.
 type ExportResult struct {
 	Course           any        `json:"course,omitempty"`
 	Tabs             []any      `json:"tabs,omitempty"`
@@ -63,7 +64,6 @@ type ExportResult struct {
 	ExportMeta       ExportMeta `json:"_export_meta"`
 }
 
-// authError is used to distinguish 401 errors that should abort the export.
 type authError struct {
 	msg string
 }
@@ -75,7 +75,6 @@ func isAuthError(err error) bool {
 	return ok
 }
 
-// exportExitCode returns 0 if all sections succeeded, 8 if any failed.
 func exportExitCode(result *ExportResult) int {
 	if len(result.ExportMeta.SectionsFailed) > 0 {
 		return 8
@@ -83,7 +82,6 @@ func exportExitCode(result *ExportResult) int {
 	return 0
 }
 
-// filterSince filters a slice of items by the updated_at field.
 func filterSince(items []any, since time.Time) []any {
 	if since.IsZero() {
 		return items
@@ -117,8 +115,26 @@ func filterSince(items []any, since time.Time) []any {
 	return filtered
 }
 
-// fetchListRaw fetches a paginated list endpoint and returns raw []map[string]any.
-func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, pageSize int) (items []map[string]any, requestCount int, err error) {
+func acquireSem(ctx context.Context, sem chan struct{}) error {
+	if sem == nil {
+		return nil
+	}
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseSem(sem chan struct{}) {
+	if sem != nil {
+		<-sem
+	}
+}
+
+// fetchListRaw fetches a paginated list endpoint; sem bounds in-flight requests when non-nil.
+func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, pageSize int, sem chan struct{}) (items []any, requestCount int, err error) {
 	if query == nil {
 		query = url.Values{}
 	}
@@ -126,80 +142,84 @@ func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query
 		query.Set("per_page", fmt.Sprintf("%d", pageSize))
 	}
 
-	var allItems []map[string]any
+	var allItems []any
 	reqCount := 0
-	currentPath := path
+	nextURL := ""
 
 	for {
-		select {
-		case <-ctx.Done():
-			return allItems, reqCount, ctx.Err()
-		default:
-		}
-
-		resp, err := client.Do(ctx, "GET", currentPath, query, nil)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return allItems, reqCount, err
 		}
+		if err := acquireSem(ctx, sem); err != nil {
+			return allItems, reqCount, err
+		}
+
+		var resp *http.Response
+		var reqErr error
+		if nextURL != "" {
+			resp, reqErr = client.DoURL(ctx, "GET", nextURL, nil)
+		} else {
+			resp, reqErr = client.Do(ctx, "GET", path, query, nil)
+		}
+		if reqErr != nil {
+			releaseSem(sem)
+			return allItems, reqCount + 1, reqErr
+		}
+		statusCode := resp.StatusCode
+		linkHeader := resp.Header.Get("Link")
+		var pageItems []any
+		decodeErr := json.NewDecoder(resp.Body).Decode(&pageItems)
+		resp.Body.Close()
+		releaseSem(sem)
 		reqCount++
 
-		if resp.StatusCode >= 400 {
-			resp.Body.Close()
-			return allItems, reqCount, classifyStatusCode(resp.StatusCode)
+		if statusCode >= 400 {
+			return allItems, reqCount, classifyStatusCode(statusCode)
 		}
-
-		var pageItems []map[string]any
-		if err := json.NewDecoder(resp.Body).Decode(&pageItems); err != nil {
-			resp.Body.Close()
-			return allItems, reqCount, fmt.Errorf("decode list response: %w", err)
+		if decodeErr != nil {
+			return allItems, reqCount, fmt.Errorf("decode list response: %w", decodeErr)
 		}
-		resp.Body.Close()
 
 		allItems = append(allItems, pageItems...)
 
-		linkHeader := resp.Header.Get("Link")
 		if linkHeader == "" {
 			break
 		}
 		links := canvas.ParseLinkHeader(linkHeader)
-		nextURL, ok := links["next"]
-		if !ok || nextURL == "" {
+		next, ok := links["next"]
+		if !ok || next == "" {
 			break
 		}
-		parsed, err := url.Parse(nextURL)
-		if err != nil {
-			break
-		}
-		currentPath = parsed.Path
-		if parsed.RawQuery != "" {
-			query = parsed.Query()
-		} else {
-			query = nil
-		}
+		nextURL = next
 	}
 
 	return allItems, reqCount, nil
 }
 
-// fetchSingleRaw fetches a single resource and returns it as map[string]any.
-func fetchSingleRaw(ctx context.Context, client *canvas.Client, path string, query url.Values) (item map[string]any, requestCount int, err error) {
+func fetchSingleRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, sem chan struct{}) (item map[string]any, requestCount int, err error) {
+	if err := acquireSem(ctx, sem); err != nil {
+		return nil, 0, err
+	}
 	resp, err := client.Do(ctx, "GET", path, query, nil)
 	if err != nil {
+		releaseSem(sem)
 		return nil, 1, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
+		releaseSem(sem)
 		return nil, 1, classifyStatusCode(resp.StatusCode)
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&item); err != nil {
+		releaseSem(sem)
 		return nil, 1, fmt.Errorf("decode response: %w", err)
 	}
+	releaseSem(sem)
 	return item, 1, nil
 }
 
-// classifyStatusCode returns an authError for 401, or a generic error.
 func classifyStatusCode(status int) error {
 	if status == 401 {
 		return &authError{msg: "API error: status 401"}
@@ -207,7 +227,6 @@ func classifyStatusCode(status int) error {
 	return fmt.Errorf("api error: status %d", status)
 }
 
-// classifyError inspects an error and returns an authError for 401s.
 func classifyError(err error) error {
 	if err == nil {
 		return nil
@@ -219,7 +238,154 @@ func classifyError(err error) error {
 	return err
 }
 
-// ExportContext fetches multiple Canvas API endpoints and returns an aggregated result.
+// listSectionSpec describes a uniform paginated list section declaratively.
+type listSectionSpec struct {
+	name          string
+	path          func(courseID string) string
+	query         func(courseID string) url.Values
+	sinceFiltered bool
+	apply         func(r *ExportResult, items []any)
+}
+
+func coursePath(courseID, suffix string) string {
+	return fmt.Sprintf("/api/v1/courses/%s%s", courseID, suffix)
+}
+
+var listSectionSpecs = []listSectionSpec{
+	{
+		name: "tabs", sinceFiltered: true,
+		path:  func(id string) string { return coursePath(id, "/tabs") },
+		apply: func(r *ExportResult, items []any) { r.Tabs = items },
+	},
+	{
+		name: "assignments", sinceFiltered: true,
+		path:  func(id string) string { return coursePath(id, "/assignments") },
+		query: func(string) url.Values { return url.Values{"order_by": {"due_at"}} },
+		apply: func(r *ExportResult, items []any) { r.Assignments = items },
+	},
+	{
+		name:  "assignment_groups",
+		path:  func(id string) string { return coursePath(id, "/assignment_groups") },
+		apply: func(r *ExportResult, items []any) { r.AssignmentGroups = items },
+	},
+	{
+		name: "files", sinceFiltered: true,
+		path:  func(id string) string { return coursePath(id, "/files") },
+		apply: func(r *ExportResult, items []any) { r.Files = items },
+	},
+	{
+		name:  "folders",
+		path:  func(id string) string { return coursePath(id, "/folders") },
+		apply: func(r *ExportResult, items []any) { r.Folders = items },
+	},
+	{
+		name: "announcements", sinceFiltered: true,
+		path: func(string) string { return "/api/v1/announcements" },
+		query: func(id string) url.Values {
+			return url.Values{"context_codes[]": {fmt.Sprintf("course_%s", id)}}
+		},
+		apply: func(r *ExportResult, items []any) { r.Announcements = items },
+	},
+	{
+		name: "discussions", sinceFiltered: true,
+		path:  func(id string) string { return coursePath(id, "/discussion_topics") },
+		query: func(string) url.Values { return url.Values{"only_announcements": {"false"}} },
+		apply: func(r *ExportResult, items []any) { r.Discussions = items },
+	},
+	{
+		name: "quizzes", sinceFiltered: true,
+		path:  func(id string) string { return coursePath(id, "/quizzes") },
+		apply: func(r *ExportResult, items []any) { r.Quizzes = items },
+	},
+	{
+		name:  "rubrics",
+		path:  func(id string) string { return coursePath(id, "/rubrics") },
+		apply: func(r *ExportResult, items []any) { r.Rubrics = items },
+	},
+	{
+		name:  "enrollments",
+		path:  func(id string) string { return coursePath(id, "/enrollments") },
+		apply: func(r *ExportResult, items []any) { r.Enrollments = items },
+	},
+	{
+		name:  "sections",
+		path:  func(id string) string { return coursePath(id, "/sections") },
+		apply: func(r *ExportResult, items []any) { r.Sections = items },
+	},
+	{
+		name: "calendar_events", sinceFiltered: true,
+		path: func(string) string { return "/api/v1/calendar_events" },
+		query: func(id string) url.Values {
+			return url.Values{"context_codes[]": {fmt.Sprintf("course_%s", id)}}
+		},
+		apply: func(r *ExportResult, items []any) { r.CalendarEvents = items },
+	},
+	{
+		name: "submissions", sinceFiltered: true,
+		path:  func(id string) string { return coursePath(id, "/students/submissions") },
+		query: func(string) url.Values { return url.Values{"student_ids[]": {"all"}} },
+		apply: func(r *ExportResult, items []any) { r.Submissions = items },
+	},
+	{
+		name: "grades",
+		path: func(id string) string { return coursePath(id, "/enrollments") },
+		query: func(string) url.Values {
+			return url.Values{"user_id[]": {"self"}, "include[]": {"total_scores"}}
+		},
+		apply: func(r *ExportResult, items []any) { r.Grades = items },
+	},
+}
+
+func findSpec(name string) *listSectionSpec {
+	for i := range listSectionSpecs {
+		if listSectionSpecs[i].name == name {
+			return &listSectionSpecs[i]
+		}
+	}
+	return nil
+}
+
+func fetchListSection(ctx context.Context, client *canvas.Client, spec *listSectionSpec, courseID string, since time.Time, sem chan struct{}) (items []any, reqCount int, err error) {
+	var query url.Values
+	if spec.query != nil {
+		query = spec.query(courseID)
+	}
+	items, reqCount, err = fetchListRaw(ctx, client, spec.path(courseID), query, 100, sem)
+	if err != nil {
+		return nil, reqCount, classifyError(err)
+	}
+	if spec.sinceFiltered {
+		items = filterSince(items, since)
+	}
+	return items, reqCount, nil
+}
+
+// sectionSlot is an indexed result slot for one section, giving deterministic
+// output ordering regardless of completion order.
+type sectionSlot struct {
+	items  []any
+	single map[string]any
+	err    error
+}
+
+// exportState coordinates the concurrent fetchers.
+type exportState struct {
+	sem         chan struct{}
+	modulesDone chan struct{}
+	modules     []any
+	reqCount    atomic.Int64
+}
+
+func clampConcurrency(n int) int {
+	if n <= 0 {
+		return 4
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
 func ExportContext(ctx context.Context, client *canvas.Client, courseID string, opts ExportContextOpts) (*ExportResult, error) {
 	start := time.Now()
 
@@ -227,6 +393,17 @@ func ExportContext(ctx context.Context, client *canvas.Client, courseID string, 
 	if len(sections) == 0 {
 		sections = allExportSections
 	}
+	// Dedupe while preserving order: duplicate sections would double-fetch and
+	// double-close the modulesDone channel.
+	seen := make(map[string]bool, len(sections))
+	deduped := make([]string, 0, len(sections))
+	for _, s := range sections {
+		if !seen[s] {
+			seen[s] = true
+			deduped = append(deduped, s)
+		}
+	}
+	sections = deduped
 
 	var sinceTime time.Time
 	if opts.Since != "" {
@@ -237,32 +414,103 @@ func ExportContext(ctx context.Context, client *canvas.Client, courseID string, 
 		}
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	state := &exportState{
+		sem:         make(chan struct{}, clampConcurrency(opts.Concurrency)),
+		modulesDone: make(chan struct{}),
+	}
+
+	slots := make([]sectionSlot, len(sections))
+	var mu sync.Mutex
+	var authErr error
+
+	recordAuth := func(err error) {
+		mu.Lock()
+		if authErr == nil {
+			authErr = err
+		}
+		mu.Unlock()
+		cancel()
+	}
+
+	// Fetch course first when requested, so broken auth aborts on request #1.
+	for i, section := range sections {
+		if section != "course" {
+			continue
+		}
+		err := fetchCourseSection(ctx, client, courseID, state, &slots[i])
+		if err != nil && isAuthError(err) {
+			return nil, err
+		}
+		break
+	}
+
+	hasModules := slices.Contains(sections, "modules")
+	if !hasModules {
+		close(state.modulesDone)
+	}
+
+	var wg sync.WaitGroup
+	for i, section := range sections {
+		if section == "course" {
+			continue
+		}
+		wg.Add(1)
+		go func(i int, section string) {
+			defer wg.Done()
+			err := runSection(ctx, client, courseID, section, sinceTime, state, &slots[i])
+			if err != nil {
+				slots[i].err = err
+				if isAuthError(err) {
+					recordAuth(err)
+				}
+			}
+		}(i, section)
+	}
+	wg.Wait()
+
+	if authErr != nil {
+		return nil, authErr
+	}
+
 	result := &ExportResult{}
 	meta := ExportMeta{
 		GeneratedAt:       start.UTC().Format(time.RFC3339),
 		CourseID:          courseID,
 		SectionsRequested: sections,
 	}
-	totalRequests := 0
 
-	for _, section := range sections {
-		reqCount, err := fetchSection(ctx, client, courseID, section, sinceTime, result)
-		totalRequests += reqCount
-
-		if err != nil {
-			if isAuthError(err) {
-				return nil, err
-			}
+	for i, section := range sections {
+		slot := slots[i]
+		if slot.err != nil {
 			meta.SectionsFailed = append(meta.SectionsFailed, section)
-			meta.Warnings = append(meta.Warnings, fmt.Sprintf("%s: %s", section, err.Error()))
-		} else {
-			meta.SectionsSucceeded = append(meta.SectionsSucceeded, section)
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("%s: %s", section, slot.err.Error()))
+			continue
+		}
+		meta.SectionsSucceeded = append(meta.SectionsSucceeded, section)
+		if section == "course" {
+			if slot.single != nil {
+				result.Course = slot.single
+			}
+			continue
+		}
+		if len(slot.items) == 0 {
+			continue
+		}
+		if section == "modules" {
+			result.Modules = slot.items
+		} else if section == "pages" {
+			result.Pages = slot.items
+		} else if spec := findSpec(section); spec != nil {
+			spec.apply(result, slot.items)
 		}
 	}
 
-	meta.RequestCount = totalRequests
+	meta.RequestCount = int(state.reqCount.Load())
 	dur := time.Since(start).Milliseconds()
-	if dur == 0 && totalRequests > 0 {
+	if dur == 0 && meta.RequestCount > 0 {
 		dur = 1
 	}
 	meta.DurationMS = dur
@@ -271,207 +519,158 @@ func ExportContext(ctx context.Context, client *canvas.Client, courseID string, 
 	return result, nil
 }
 
-// fetchSection fetches a single export section and populates the result.
-func fetchSection(ctx context.Context, client *canvas.Client, courseID, section string, since time.Time, result *ExportResult) (int, error) {
-	switch section {
-	case "course":
-		return fetchCourseSection(ctx, client, courseID, result)
-	case "tabs":
-		return fetchTabsSection(ctx, client, courseID, since, result)
-	case "modules":
-		return fetchModulesSection(ctx, client, courseID, since, result)
-	case "assignments":
-		return fetchAssignmentsSection(ctx, client, courseID, since, result)
-	case "assignment_groups":
-		return fetchAssignmentGroupsSection(ctx, client, courseID, result)
-	case "files":
-		return fetchFilesSection(ctx, client, courseID, since, result)
-	case "folders":
-		return fetchFoldersSection(ctx, client, courseID, result)
-	case "pages":
-		return fetchPagesSection(ctx, client, courseID, since, result)
-	case "announcements":
-		return fetchAnnouncementsSection(ctx, client, courseID, since, result)
-	case "discussions":
-		return fetchDiscussionsSection(ctx, client, courseID, since, result)
-	case "quizzes":
-		return fetchQuizzesSection(ctx, client, courseID, since, result)
-	case "rubrics":
-		return fetchRubricsSection(ctx, client, courseID, result)
-	case "enrollments":
-		return fetchEnrollmentsSection(ctx, client, courseID, result)
-	case "sections":
-		return fetchSectionsSection(ctx, client, courseID, result)
-	case "calendar_events":
-		return fetchCalendarEventsSection(ctx, client, courseID, since, result)
-	case "submissions":
-		return fetchSubmissionsSection(ctx, client, courseID, since, result)
-	case "grades":
-		return fetchGradesSection(ctx, client, courseID, result)
-	default:
-		return 0, fmt.Errorf("unknown section: %s", section)
-	}
-}
-
-func fetchCourseSection(ctx context.Context, client *canvas.Client, courseID string, result *ExportResult) (int, error) {
+func fetchCourseSection(ctx context.Context, client *canvas.Client, courseID string, state *exportState, slot *sectionSlot) error {
 	query := url.Values{
 		"include[]": {"term", "total_scores"},
 	}
-	course, reqCount, err := fetchSingleRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s", courseID), query)
+	course, reqCount, err := fetchSingleRaw(ctx, client, coursePath(courseID, ""), query, state.sem)
+	state.reqCount.Add(int64(reqCount))
 	if err != nil {
-		return reqCount, classifyError(err)
+		slot.err = classifyError(err)
+		return slot.err
 	}
-	result.Course = course
-	return reqCount, nil
+	slot.single = course
+	return nil
 }
 
-func fetchTabsSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/tabs", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
+func runSection(ctx context.Context, client *canvas.Client, courseID, section string, since time.Time, state *exportState, slot *sectionSlot) error {
+	if spec := findSpec(section); spec != nil {
+		items, reqCount, err := fetchListSection(ctx, client, spec, courseID, since, state.sem)
+		state.reqCount.Add(int64(reqCount))
+		if err != nil {
+			return err
+		}
+		slot.items = items
+		return nil
 	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
+	switch section {
+	case "modules":
+		return fetchModulesSection(ctx, client, courseID, since, state, slot)
+	case "pages":
+		return fetchPagesSection(ctx, client, courseID, since, state, slot)
+	default:
+		return fmt.Errorf("unknown section: %s", section)
 	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Tabs = filtered
-	}
-	return reqCount, nil
 }
 
-func fetchModulesSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
+// fetchModulesSection fetches modules, fanning out per-module item fetches
+// when Canvas omits inline items.
+func fetchModulesSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, state *exportState, slot *sectionSlot) error {
+	defer close(state.modulesDone)
+
 	query := url.Values{
 		"include[]": {"items", "content_details"},
 	}
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/modules", courseID), query, 100)
+	items, reqCount, err := fetchListRaw(ctx, client, coursePath(courseID, "/modules"), query, 100, state.sem)
+	state.reqCount.Add(int64(reqCount))
 	if err != nil {
-		return reqCount, classifyError(err)
+		return classifyError(err)
 	}
-	anyItems := make([]any, len(items))
+
+	type itemFetch struct {
+		index    int
+		moduleID int
+	}
+	var pending []itemFetch
 	for i, item := range items {
-		itemsList, hasItems := item["items"].([]any)
-		itemsCountFloat, hasCount := item["items_count"].(float64)
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemsList, hasItems := m["items"].([]any)
+		itemsCountFloat, hasCount := m["items_count"].(float64)
 		itemsCount := 0
 		if hasCount {
 			itemsCount = int(itemsCountFloat)
 		}
+		moduleIDFloat, ok := m["id"].(float64)
+		if (!hasItems || len(itemsList) == 0) && itemsCount > 0 && ok {
+			pending = append(pending, itemFetch{index: i, moduleID: int(moduleIDFloat)})
+		}
+	}
 
-		if (!hasItems || len(itemsList) == 0) && itemsCount > 0 {
-			moduleIDFloat, ok := item["id"].(float64)
-			if ok {
-				moduleID := int(moduleIDFloat)
-				modItems, rc, modErr := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/modules/%d/items", courseID, moduleID), nil, 100)
-				reqCount += rc
-				if modErr == nil {
-					var anyModItems []any
-					for _, mi := range modItems {
-						anyModItems = append(anyModItems, mi)
-					}
-					item["items"] = anyModItems
-				}
+	var wg sync.WaitGroup
+	for _, pf := range pending {
+		wg.Add(1)
+		go func(pf itemFetch) {
+			defer wg.Done()
+			modItems, rc, modErr := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/modules/%d/items", courseID, pf.moduleID), nil, 100, state.sem)
+			state.reqCount.Add(int64(rc))
+			if modErr != nil {
+				return
 			}
+			m, ok := items[pf.index].(map[string]any)
+			if !ok {
+				return
+			}
+			m["items"] = modItems
+		}(pf)
+	}
+	wg.Wait()
+
+	filtered := filterSince(items, since)
+	slot.items = filtered
+	state.modules = filtered
+	return nil
+}
+
+// fetchPagesSection fetches the page list then each page body concurrently;
+// on list failure it falls back to page URLs extracted from module items.
+func fetchPagesSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, state *exportState, slot *sectionSlot) error {
+	pages, reqCount, err := fetchListRaw(ctx, client, coursePath(courseID, "/pages"), nil, 100, state.sem)
+	state.reqCount.Add(int64(reqCount))
+	if err != nil {
+		if isAuthError(classifyError(err)) {
+			return classifyError(err)
 		}
-
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Modules = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchAssignmentsSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	query := url.Values{
-		"order_by": {"due_at"},
-	}
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/assignments", courseID), query, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Assignments = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchAssignmentGroupsSection(ctx context.Context, client *canvas.Client, courseID string, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/assignment_groups", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	if len(items) > 0 {
-		anyItems := make([]any, len(items))
-		for i, item := range items {
-			anyItems[i] = item
+		<-state.modulesDone
+		if len(state.modules) > 0 {
+			return fetchPagesFromModules(ctx, client, courseID, since, state, slot)
 		}
-		result.AssignmentGroups = anyItems
+		return classifyError(err)
 	}
-	return reqCount, nil
-}
 
-func fetchFilesSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/files", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Files = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchPagesSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	pages, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/pages", courseID), nil, 100)
-	if err != nil {
-		if result.Modules != nil {
-			return fetchPagesFromModules(ctx, client, courseID, since, result, reqCount)
+	fullPages := make([]any, len(pages))
+	var wg sync.WaitGroup
+	for i, p := range pages {
+		m, ok := p.(map[string]any)
+		if !ok {
+			fullPages[i] = p
+			continue
 		}
-		return reqCount, classifyError(err)
-	}
-
-	var fullPages []any
-	for _, p := range pages {
-		pageURL, _ := p["url"].(string)
+		pageURL, _ := m["url"].(string)
 		if pageURL == "" {
-			fullPages = append(fullPages, p)
+			fullPages[i] = p
 			continue
 		}
-		page, rc, err := fetchSingleRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/pages/%s", courseID, pageURL), nil)
-		reqCount += rc
-		if err != nil {
-			fullPages = append(fullPages, p)
-			continue
-		}
-		fullPages = append(fullPages, page)
+		wg.Add(1)
+		go func(i int, stub any, pageURL string) {
+			defer wg.Done()
+			page, rc, err := fetchSingleRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/pages/%s", courseID, pageURL), nil, state.sem)
+			state.reqCount.Add(int64(rc))
+			if err != nil {
+				fullPages[i] = stub
+				return
+			}
+			fullPages[i] = page
+		}(i, p, pageURL)
 	}
+	wg.Wait()
 
-	filtered := filterSince(fullPages, since)
-	if len(filtered) > 0 {
-		result.Pages = filtered
-	}
-	return reqCount, nil
+	slot.items = filterSince(fullPages, since)
+	return nil
 }
 
 // fetchPagesFromModules extracts page URLs from module items and fetches each page individually.
-func fetchPagesFromModules(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult, baseReqCount int) (int, error) {
-	reqCount := baseReqCount
+func fetchPagesFromModules(ctx context.Context, client *canvas.Client, courseID string, since time.Time, state *exportState, slot *sectionSlot) error {
 	seen := make(map[string]bool)
-	var fullPages []any
+	type pageRef struct {
+		url  string
+		stub any
+	}
+	var refs []pageRef
 
-	for _, mod := range result.Modules {
+	for _, mod := range state.modules {
 		m, ok := mod.(map[string]any)
 		if !ok {
 			continue
@@ -493,193 +692,29 @@ func fetchPagesFromModules(ctx context.Context, client *canvas.Client, courseID 
 				continue
 			}
 			seen[pageURL] = true
+			refs = append(refs, pageRef{url: pageURL, stub: it})
+		}
+	}
 
-			page, rc, err := fetchSingleRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/pages/%s", courseID, pageURL), nil)
-			reqCount += rc
+	fullPages := make([]any, len(refs))
+	var wg sync.WaitGroup
+	for i, ref := range refs {
+		wg.Add(1)
+		go func(i int, ref pageRef) {
+			defer wg.Done()
+			page, rc, err := fetchSingleRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/pages/%s", courseID, ref.url), nil, state.sem)
+			state.reqCount.Add(int64(rc))
 			if err != nil {
-				fullPages = append(fullPages, it)
-				continue
+				fullPages[i] = ref.stub
+				return
 			}
-			fullPages = append(fullPages, page)
-		}
+			fullPages[i] = page
+		}(i, ref)
 	}
+	wg.Wait()
 
-	filtered := filterSince(fullPages, since)
-	if len(filtered) > 0 {
-		result.Pages = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchAnnouncementsSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	query := url.Values{
-		"context_codes[]": {fmt.Sprintf("course_%s", courseID)},
-	}
-	items, reqCount, err := fetchListRaw(ctx, client, "/api/v1/announcements", query, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Announcements = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchDiscussionsSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	query := url.Values{
-		"only_announcements": {"false"},
-	}
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/discussion_topics", courseID), query, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Discussions = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchSubmissionsSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	query := url.Values{
-		"student_ids[]": {"all"},
-	}
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/students/submissions", courseID), query, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Submissions = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchGradesSection(ctx context.Context, client *canvas.Client, courseID string, result *ExportResult) (int, error) {
-	query := url.Values{
-		"user_id[]": {"self"},
-		"include[]": {"total_scores"},
-	}
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/enrollments", courseID), query, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	if len(items) > 0 {
-		anyItems := make([]any, len(items))
-		for i, item := range items {
-			anyItems[i] = item
-		}
-		result.Grades = anyItems
-	}
-	return reqCount, nil
-}
-
-func fetchFoldersSection(ctx context.Context, client *canvas.Client, courseID string, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/folders", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	if len(items) > 0 {
-		anyItems := make([]any, len(items))
-		for i, item := range items {
-			anyItems[i] = item
-		}
-		result.Folders = anyItems
-	}
-	return reqCount, nil
-}
-
-func fetchQuizzesSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/quizzes", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.Quizzes = filtered
-	}
-	return reqCount, nil
-}
-
-func fetchRubricsSection(ctx context.Context, client *canvas.Client, courseID string, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/rubrics", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	if len(items) > 0 {
-		anyItems := make([]any, len(items))
-		for i, item := range items {
-			anyItems[i] = item
-		}
-		result.Rubrics = anyItems
-	}
-	return reqCount, nil
-}
-
-func fetchEnrollmentsSection(ctx context.Context, client *canvas.Client, courseID string, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/enrollments", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	if len(items) > 0 {
-		anyItems := make([]any, len(items))
-		for i, item := range items {
-			anyItems[i] = item
-		}
-		result.Enrollments = anyItems
-	}
-	return reqCount, nil
-}
-
-func fetchSectionsSection(ctx context.Context, client *canvas.Client, courseID string, result *ExportResult) (int, error) {
-	items, reqCount, err := fetchListRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/sections", courseID), nil, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	if len(items) > 0 {
-		anyItems := make([]any, len(items))
-		for i, item := range items {
-			anyItems[i] = item
-		}
-		result.Sections = anyItems
-	}
-	return reqCount, nil
-}
-
-func fetchCalendarEventsSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, result *ExportResult) (int, error) {
-	query := url.Values{
-		"context_codes[]": {fmt.Sprintf("course_%s", courseID)},
-	}
-	items, reqCount, err := fetchListRaw(ctx, client, "/api/v1/calendar_events", query, 100)
-	if err != nil {
-		return reqCount, classifyError(err)
-	}
-	anyItems := make([]any, len(items))
-	for i, item := range items {
-		anyItems[i] = item
-	}
-	filtered := filterSince(anyItems, since)
-	if len(filtered) > 0 {
-		result.CalendarEvents = filtered
-	}
-	return reqCount, nil
+	slot.items = filterSince(fullPages, since)
+	return nil
 }
 
 // newCoursesExportContextCmd returns `courses export-context`.
@@ -688,8 +723,10 @@ func newCoursesExportContextCmd() *cobra.Command {
 		Use:   "export-context",
 		Short: "Export course context to JSON",
 		Long: `Aggregates data from multiple Canvas API endpoints into a single JSON output
-for offline review and agent consumption. Sections are fetched sequentially with
-error isolation — a failure in one section does not abort others.`,
+for offline review and agent consumption. Sections are fetched concurrently with
+a bounded number of in-flight requests (--concurrency, default 4) and error
+isolation — a failure in one section does not abort others. A 401 aborts the
+export and cancels remaining requests.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := GetConfig(cmd.Context())
 			if cfg == nil {
@@ -705,6 +742,7 @@ error isolation — a failure in one section does not abort others.`,
 			outPath, _ := cmd.Flags().GetString("out")
 			includeStr, _ := cmd.Flags().GetString("include")
 			since, _ := cmd.Flags().GetString("since")
+			concurrency, _ := cmd.Flags().GetInt("concurrency")
 
 			var include []string
 			if includeStr != "" {
@@ -713,8 +751,9 @@ error isolation — a failure in one section does not abort others.`,
 
 			client := newClientFromCfg(cfg)
 			result, err := ExportContext(cmd.Context(), client, courseID, ExportContextOpts{
-				Include: include,
-				Since:   since,
+				Include:     include,
+				Since:       since,
+				Concurrency: concurrency,
 			})
 			if err != nil {
 				if jsonMode {
@@ -761,6 +800,7 @@ error isolation — a failure in one section does not abort others.`,
 	cmd.Flags().String("include", "", "comma-separated list of sections to include")
 	cmd.Flags().String("since", "", "only include items updated after this date (ISO 8601)")
 	cmd.Flags().String("download-files", "", "directory to download file attachments into")
+	cmd.Flags().Int("concurrency", 4, "max concurrent API requests (1-8; 1 = sequential)")
 
 	return cmd
 }

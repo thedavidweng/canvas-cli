@@ -503,402 +503,6 @@ func TestExportContext_SinceFilter(t *testing.T) {
 
 // --- fetchPagesFromModules ---
 
-func TestFetchPagesFromModules_ExtractsPageURLs(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	// Mock individual page fetches
-	mock.On("GET", "/api/v1/courses/1/pages/syllabus", 200, map[string]any{
-		"url": "syllabus", "title": "Syllabus", "body": "<p>Full syllabus</p>",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
-	})
-	mock.On("GET", "/api/v1/courses/1/pages/schedule", 200, map[string]any{
-		"url": "schedule", "title": "Schedule", "body": "<p>Weekly schedule</p>",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-06-01T00:00:00Z",
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "syllabus",
-						"title":    "Syllabus",
-					},
-					map[string]any{
-						"type":     "Page",
-						"page_url": "schedule",
-						"title":    "Schedule",
-					},
-				},
-			},
-		},
-	}
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	if reqCount != 2 {
-		t.Errorf("expected 2 requests, got %d", reqCount)
-	}
-	if result.Pages == nil {
-		t.Fatal("expected pages to be populated")
-	}
-	if len(result.Pages) != 2 {
-		t.Errorf("expected 2 pages, got %d", len(result.Pages))
-	}
-}
-
-func TestFetchPagesFromModules_SkipsNonPageItems(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/pages/syllabus", 200, map[string]any{
-		"url": "syllabus", "title": "Syllabus", "body": "<p>Full syllabus</p>",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "syllabus",
-						"title":    "Syllabus",
-					},
-					map[string]any{
-						"type":  "Assignment",
-						"title": "Essay 1",
-					},
-					map[string]any{
-						"type":  "Quiz",
-						"title": "Quiz 1",
-					},
-				},
-			},
-		},
-	}
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	// Only the Page item should be fetched
-	if reqCount != 1 {
-		t.Errorf("expected 1 request (only Page items), got %d", reqCount)
-	}
-	if len(result.Pages) != 1 {
-		t.Errorf("expected 1 page, got %d", len(result.Pages))
-	}
-}
-
-func TestFetchPagesFromModules_DeduplicatesPageURLs(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/pages/syllabus", 200, map[string]any{
-		"url": "syllabus", "title": "Syllabus", "body": "<p>Full syllabus</p>",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "syllabus",
-						"title":    "Syllabus",
-					},
-				},
-			},
-			map[string]any{
-				"id":   "11",
-				"name": "Week 2",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "syllabus", // duplicate
-						"title":    "Syllabus Again",
-					},
-				},
-			},
-		},
-	}
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	// Only 1 request because the second URL is a duplicate
-	if reqCount != 1 {
-		t.Errorf("expected 1 request (duplicate skipped), got %d", reqCount)
-	}
-}
-
-func TestFetchPagesFromModules_FetchErrorIncludesStub(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	// Page fetch returns 403
-	mock.On("GET", "/api/v1/courses/1/pages/forbidden", 403, map[string]any{
-		"errors": []map[string]any{{"message": "forbidden"}},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "forbidden",
-						"title":    "Forbidden Page",
-					},
-				},
-			},
-		},
-	}
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules should not return error on fetch failure: %v", err)
-	}
-	if reqCount != 1 {
-		t.Errorf("expected 1 request, got %d", reqCount)
-	}
-	// Should include the stub (the original module item)
-	if result.Pages == nil {
-		t.Fatal("expected pages to include stub on error")
-	}
-	if len(result.Pages) != 1 {
-		t.Errorf("expected 1 page (stub), got %d", len(result.Pages))
-	}
-}
-
-func TestFetchPagesFromModules_EmptyModules(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{},
-	}
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	if reqCount != 0 {
-		t.Errorf("expected 0 requests, got %d", reqCount)
-	}
-	if result.Pages != nil {
-		t.Errorf("expected pages to be nil for empty modules, got %v", result.Pages)
-	}
-}
-
-func TestFetchPagesFromModules_SkipsEmptyPageURL(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "", // empty page_url
-						"title":    "Empty URL Page",
-					},
-				},
-			},
-		},
-	}
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	if reqCount != 0 {
-		t.Errorf("expected 0 requests (empty page_url skipped), got %d", reqCount)
-	}
-}
-
-func TestFetchPagesFromModules_InvalidModuleType(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			"not a map", // invalid type
-			42,          // invalid type
-			map[string]any{ // valid module but no items
-				"id":   "10",
-				"name": "Empty Module",
-			},
-			map[string]any{ // valid module but items is not an array
-				"id":    "11",
-				"name":  "Bad Items",
-				"items": "not an array",
-			},
-		},
-	}
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	if reqCount != 0 {
-		t.Errorf("expected 0 requests (invalid modules skipped), got %d", reqCount)
-	}
-}
-
-func TestFetchPagesFromModules_InvalidItemType(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					"not a map", // invalid item type
-					42,          // invalid item type
-					map[string]any{
-						"type":     "Page",
-						"page_url": "valid-page",
-						"title":    "Valid Page",
-					},
-				},
-			},
-		},
-	}
-
-	mock.On("GET", "/api/v1/courses/1/pages/valid-page", 200, map[string]any{
-		"url": "valid-page", "title": "Valid Page", "body": "<p>Content</p>",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
-	})
-
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	if reqCount != 1 {
-		t.Errorf("expected 1 request (invalid items skipped), got %d", reqCount)
-	}
-	if len(result.Pages) != 1 {
-		t.Errorf("expected 1 page, got %d", len(result.Pages))
-	}
-}
-
-func TestFetchPagesFromModules_SinceFilter(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/pages/old-page", 200, map[string]any{
-		"url": "old-page", "title": "Old Page", "body": "<p>Old</p>",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
-	})
-	mock.On("GET", "/api/v1/courses/1/pages/new-page", 200, map[string]any{
-		"url": "new-page", "title": "New Page", "body": "<p>New</p>",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-06-01T00:00:00Z",
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "old-page",
-						"title":    "Old Page",
-					},
-					map[string]any{
-						"type":     "Page",
-						"page_url": "new-page",
-						"title":    "New Page",
-					},
-				},
-			},
-		},
-	}
-
-	since, _ := time.Parse(time.RFC3339, "2026-04-01T00:00:00Z")
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", since, result, 0)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	if reqCount != 2 {
-		t.Errorf("expected 2 requests (both fetched), got %d", reqCount)
-	}
-	// Only the new page should pass the since filter
-	if len(result.Pages) != 1 {
-		t.Errorf("expected 1 page after since filter, got %d", len(result.Pages))
-	}
-}
-
-func TestFetchPagesFromModules_BaseReqCount(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/pages/page1", 200, map[string]any{
-		"url": "page1", "title": "Page 1",
-		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{
-		Modules: []any{
-			map[string]any{
-				"id":   "10",
-				"name": "Week 1",
-				"items": []any{
-					map[string]any{
-						"type":     "Page",
-						"page_url": "page1",
-						"title":    "Page 1",
-					},
-				},
-			},
-		},
-	}
-
-	// Start with a base request count of 5
-	reqCount, err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, result, 5)
-	if err != nil {
-		t.Fatalf("fetchPagesFromModules failed: %v", err)
-	}
-	// 5 base + 1 page fetch = 6
-	if reqCount != 6 {
-		t.Errorf("expected 6 requests (5 base + 1 page), got %d", reqCount)
-	}
-}
-
-// --- filterSince edge cases ---
-
 func TestFilterSince_EmptyItems(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-01-01T00:00:00Z")
 	result := filterSince([]any{}, since)
@@ -1020,7 +624,7 @@ func TestFetchListRaw_NilQuerySetsDefault(t *testing.T) {
 	mock.On("GET", "/api/v1/test", 200, []map[string]any{{"id": "1"}})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 50)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 50, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1043,7 +647,7 @@ func TestFetchListRaw_PageSizeZero(t *testing.T) {
 	mock.On("GET", "/api/v1/test", 200, []map[string]any{{"id": "1"}})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, _, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 0)
+	_, _, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1061,7 +665,7 @@ func TestFetchListRaw_CancelledContext(t *testing.T) {
 	defer mock.Close()
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, _, err := fetchListRaw(ctx, client, "/api/v1/test", nil, 100)
+	_, _, err := fetchListRaw(ctx, client, "/api/v1/test", nil, 100, nil)
 	if err == nil {
 		t.Fatal("expected error for canceled context, got nil")
 	}
@@ -1072,212 +676,6 @@ func TestFetchListRaw_CancelledContext(t *testing.T) {
 // --- ExportContext edge cases ---
 
 // --- fetchCourseSection error path ---
-
-func TestFetchCourseSection_401(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1", 401, map[string]any{
-		"errors": []map[string]any{{"message": "unauthorized"}},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{}
-
-	_, err := fetchCourseSection(context.Background(), client, "1", result)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if !isAuthError(err) {
-		t.Errorf("expected authError, got %T: %v", err, err)
-	}
-}
-
-// --- fetchTabsSection error path ---
-
-// --- fetchModulesSection error paths ---
-
-func TestFetchModulesSection_WithItemsAlreadyPopulated(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
-		{
-			"id":   10.0,
-			"name": "Week 1",
-			"items": []any{
-				map[string]any{"id": "100", "title": "Item 1"},
-			},
-		},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{}
-
-	reqCount, err := fetchModulesSection(context.Background(), client, "1", time.Time{}, result)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if reqCount != 1 {
-		t.Errorf("expected 1 request (items already populated), got %d", reqCount)
-	}
-	if len(result.Modules) != 1 {
-		t.Errorf("expected 1 module, got %d", len(result.Modules))
-	}
-}
-
-func TestFetchModulesSection_FetchItemsSuccess(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
-		{"id": 10.0, "name": "Week 1", "items_count": 3.0},
-	})
-	mock.On("GET", "/api/v1/courses/1/modules/10/items", 200, []map[string]any{
-		{"id": "100", "title": "Item 1", "type": "Page"},
-		{"id": "101", "title": "Item 2", "type": "Assignment"},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{}
-
-	reqCount, err := fetchModulesSection(context.Background(), client, "1", time.Time{}, result)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if reqCount != 2 {
-		t.Errorf("expected 2 requests, got %d", reqCount)
-	}
-	if len(result.Modules) != 1 {
-		t.Errorf("expected 1 module, got %d", len(result.Modules))
-	}
-	mod, ok := result.Modules[0].(map[string]any)
-	if !ok {
-		t.Fatal("module is not a map")
-	}
-	items, ok := mod["items"].([]any)
-	if !ok {
-		t.Fatal("module items is not a slice")
-	}
-	if len(items) != 2 {
-		t.Errorf("expected 2 items, got %d", len(items))
-	}
-}
-
-func TestFetchModulesSection_StringIDSkipsItemFetch(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
-		{"id": "10", "name": "Week 1", "items_count": 3},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{}
-
-	reqCount, err := fetchModulesSection(context.Background(), client, "1", time.Time{}, result)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if reqCount != 1 {
-		t.Errorf("expected 1 request (string id skips fetch), got %d", reqCount)
-	}
-}
-
-func TestFetchModulesSection_ZeroItemsCount(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
-		{"id": 10.0, "name": "Week 1", "items_count": 0.0},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{}
-
-	reqCount, err := fetchModulesSection(context.Background(), client, "1", time.Time{}, result)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if reqCount != 1 {
-		t.Errorf("expected 1 request (items_count=0 skips fetch), got %d", reqCount)
-	}
-}
-
-func TestFetchModulesSection_NoItemsCount(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
-		{"id": 10.0, "name": "Week 1"},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{}
-
-	reqCount, err := fetchModulesSection(context.Background(), client, "1", time.Time{}, result)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if reqCount != 1 {
-		t.Errorf("expected 1 request (no items_count skips fetch), got %d", reqCount)
-	}
-}
-
-// --- fetchAssignmentsSection error path ---
-
-// --- fetchAssignmentGroupsSection error path ---
-
-// --- fetchFilesSection error path ---
-
-// --- fetchFoldersSection error path ---
-
-// --- fetchPagesSection error paths ---
-
-func TestFetchPagesSection_PageWithoutURL(t *testing.T) {
-	mock := testutil.NewMockCanvas()
-	defer mock.Close()
-
-	mock.On("GET", "/api/v1/courses/1/pages", 200, []map[string]any{
-		{"title": "No URL Page", "published": true},
-	})
-
-	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	result := &ExportResult{}
-
-	reqCount, err := fetchPagesSection(context.Background(), client, "1", time.Time{}, result)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if reqCount != 1 {
-		t.Errorf("expected 1 request, got %d", reqCount)
-	}
-	if len(result.Pages) != 1 {
-		t.Errorf("expected 1 page (without URL), got %d", len(result.Pages))
-	}
-}
-
-// --- fetchAnnouncementsSection error path ---
-
-// --- fetchDiscussionsSection error path ---
-
-// --- fetchSubmissionsSection error path ---
-
-// --- fetchGradesSection error path ---
-
-// --- fetchQuizzesSection error path ---
-
-// --- fetchRubricsSection error path ---
-
-// --- fetchEnrollmentsSection error path ---
-
-// --- fetchSectionsSection error path ---
-
-// --- fetchCalendarEventsSection error path ---
-
-// --- fetchSection unknown section ---
-
-// --- newCoursesExportContextCmd error paths ---
 
 func TestNewCoursesExportContextCmd_InvalidSinceFlag(t *testing.T) {
 	cfg := &config.ResolvedConfig{
@@ -1478,7 +876,7 @@ func TestFetchListRaw_Pagination(t *testing.T) {
 	})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 10)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1501,7 +899,7 @@ func TestFetchListRaw_PaginationWithQuery(t *testing.T) {
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
 	query := url.Values{"filter": {"active"}}
-	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", query, 10)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", query, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1540,7 +938,7 @@ func TestFetchListRaw_NextURLNoQuery(t *testing.T) {
 	baseURL = srv.URL
 
 	client := canvas.NewClient(srv.URL, "tok", "dev", 0, 0)
-	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 10)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1563,7 +961,7 @@ func TestFetchListRaw_NextURLEmpty(t *testing.T) {
 	defer srv.Close()
 
 	client := canvas.NewClient(srv.URL, "tok", "dev", 0, 0)
-	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 10)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 10, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1650,7 +1048,7 @@ func TestFetchListRaw_StatusError(t *testing.T) {
 	})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 100)
+	_, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 100, nil)
 	if err == nil {
 		t.Fatal("expected error for 500 status, got nil")
 	}
@@ -1668,7 +1066,7 @@ func TestFetchListRaw_401AuthError(t *testing.T) {
 	})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, _, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 100)
+	_, _, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 100, nil)
 	if err == nil {
 		t.Fatal("expected error for 401 status, got nil")
 	}
@@ -1684,7 +1082,7 @@ func TestFetchListRaw_DecodeError(t *testing.T) {
 	mock.On("GET", "/api/v1/test", 200, "not valid json{{{")
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 100)
+	_, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 100, nil)
 	if err == nil {
 		t.Fatal("expected decode error, got nil")
 	}
@@ -1705,7 +1103,7 @@ func TestFetchSingleRaw_StatusError(t *testing.T) {
 	})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, reqCount, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil)
+	_, reqCount, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil, nil)
 	if err == nil {
 		t.Fatal("expected error for 500 status, got nil")
 	}
@@ -1723,7 +1121,7 @@ func TestFetchSingleRaw_401AuthError(t *testing.T) {
 	})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, _, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil)
+	_, _, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil, nil)
 	if err == nil {
 		t.Fatal("expected error for 401 status, got nil")
 	}
@@ -1739,7 +1137,7 @@ func TestFetchSingleRaw_DecodeError(t *testing.T) {
 	mock.On("GET", "/api/v1/test", 200, "not valid json{{{")
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	_, reqCount, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil)
+	_, reqCount, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil, nil)
 	if err == nil {
 		t.Fatal("expected decode error, got nil")
 	}
@@ -1755,7 +1153,7 @@ func TestFetchSingleRaw_NetworkError(t *testing.T) {
 	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	closed.Close()
 	client := canvas.NewClient(closed.URL, "tok", "dev", 0, 0)
-	_, reqCount, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil)
+	_, reqCount, err := fetchSingleRaw(context.Background(), client, "/api/v1/test", nil, nil)
 	if err == nil {
 		t.Fatal("expected network error, got nil")
 	}
@@ -1790,5 +1188,599 @@ func TestNewCoursesExportContextCmd_OutFileCreationError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "create output file") {
 		t.Errorf("expected 'create output file' in error, got %q", err.Error())
+	}
+}
+
+// --- rewritten tests for the declarative/concurrent implementation ---
+
+func newModuleTestState() *exportState {
+	return &exportState{sem: make(chan struct{}, 4), modulesDone: make(chan struct{})}
+}
+
+func newPagesTestState(modules []any) *exportState {
+	done := make(chan struct{})
+	close(done)
+	return &exportState{sem: make(chan struct{}, 4), modulesDone: done, modules: modules}
+}
+
+func TestFetchCourseSection_401(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1", 401, map[string]any{
+		"errors": []map[string]any{{"message": "unauthorized"}},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newModuleTestState()
+	slot := &sectionSlot{}
+
+	err := fetchCourseSection(context.Background(), client, "1", state, slot)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !isAuthError(err) {
+		t.Errorf("expected authError, got %T: %v", err, err)
+	}
+}
+
+func TestFetchModulesSection_WithItemsAlreadyPopulated(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
+		{
+			"id":   10.0,
+			"name": "Week 1",
+			"items": []any{
+				map[string]any{"id": "100", "title": "Item 1"},
+			},
+		},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newModuleTestState()
+	slot := &sectionSlot{}
+
+	err := fetchModulesSection(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request (items already populated), got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 1 {
+		t.Errorf("expected 1 module, got %d", len(slot.items))
+	}
+}
+
+func TestFetchModulesSection_FetchItemsSuccess(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
+		{"id": 10.0, "name": "Week 1", "items_count": 3.0},
+	})
+	mock.On("GET", "/api/v1/courses/1/modules/10/items", 200, []map[string]any{
+		{"id": "100", "title": "Item 1", "type": "Page"},
+		{"id": "101", "title": "Item 2", "type": "Assignment"},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newModuleTestState()
+	slot := &sectionSlot{}
+
+	err := fetchModulesSection(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.reqCount.Load() != 2 {
+		t.Errorf("expected 2 requests, got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 1 {
+		t.Fatalf("expected 1 module, got %d", len(slot.items))
+	}
+	mod, ok := slot.items[0].(map[string]any)
+	if !ok {
+		t.Fatal("module is not a map")
+	}
+	items, ok := mod["items"].([]any)
+	if !ok {
+		t.Fatal("module items is not a slice")
+	}
+	if len(items) != 2 {
+		t.Errorf("expected 2 items, got %d", len(items))
+	}
+}
+
+func TestFetchModulesSection_StringIDSkipsItemFetch(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
+		{"id": "10", "name": "Week 1", "items_count": 3},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newModuleTestState()
+	slot := &sectionSlot{}
+
+	err := fetchModulesSection(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request (string id skips fetch), got %d", state.reqCount.Load())
+	}
+}
+
+func TestFetchModulesSection_ZeroItemsCount(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
+		{"id": 10.0, "name": "Week 1", "items_count": 0.0},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newModuleTestState()
+	slot := &sectionSlot{}
+
+	err := fetchModulesSection(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request (items_count=0 skips fetch), got %d", state.reqCount.Load())
+	}
+}
+
+func TestFetchModulesSection_NoItemsCount(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/modules", 200, []map[string]any{
+		{"id": 10.0, "name": "Week 1"},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newModuleTestState()
+	slot := &sectionSlot{}
+
+	err := fetchModulesSection(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request (no items_count skips fetch), got %d", state.reqCount.Load())
+	}
+}
+
+func TestFetchPagesSection_PageWithoutURL(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/pages", 200, []map[string]any{
+		{"title": "No URL Page", "published": true},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newPagesTestState(nil)
+	slot := &sectionSlot{}
+
+	err := fetchPagesSection(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request, got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 1 {
+		t.Errorf("expected 1 page (without URL), got %d", len(slot.items))
+	}
+}
+
+func moduleWithPageItems(items ...any) []any {
+	return []any{
+		map[string]any{"id": "10", "name": "Week 1", "items": items},
+	}
+}
+
+func TestFetchPagesFromModules_ExtractsPageURLs(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/pages/syllabus", 200, map[string]any{
+		"url": "syllabus", "title": "Syllabus", "body": "<p>Full syllabus</p>",
+		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
+	})
+	mock.On("GET", "/api/v1/courses/1/pages/schedule", 200, map[string]any{
+		"url": "schedule", "title": "Schedule", "body": "<p>Weekly schedule</p>",
+		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-06-01T00:00:00Z",
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := moduleWithPageItems(
+		map[string]any{"type": "Page", "page_url": "syllabus", "title": "Syllabus"},
+		map[string]any{"type": "Page", "page_url": "schedule", "title": "Schedule"},
+	)
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if state.reqCount.Load() != 2 {
+		t.Errorf("expected 2 requests, got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 2 {
+		t.Errorf("expected 2 pages, got %d", len(slot.items))
+	}
+}
+
+func TestFetchPagesFromModules_SkipsNonPageItems(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/pages/syllabus", 200, map[string]any{
+		"url": "syllabus", "title": "Syllabus", "body": "<p>Full syllabus</p>",
+		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := moduleWithPageItems(
+		map[string]any{"type": "Page", "page_url": "syllabus", "title": "Syllabus"},
+		map[string]any{"type": "Assignment", "title": "Essay 1"},
+		map[string]any{"type": "Quiz", "title": "Quiz 1"},
+	)
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request (only Page items), got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 1 {
+		t.Errorf("expected 1 page, got %d", len(slot.items))
+	}
+}
+
+func TestFetchPagesFromModules_DeduplicatesPageURLs(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/pages/syllabus", 200, map[string]any{
+		"url": "syllabus", "title": "Syllabus", "body": "<p>Full syllabus</p>",
+		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := []any{
+		map[string]any{"id": "10", "name": "Week 1", "items": []any{
+			map[string]any{"type": "Page", "page_url": "syllabus", "title": "Syllabus"},
+		}},
+		map[string]any{"id": "11", "name": "Week 2", "items": []any{
+			map[string]any{"type": "Page", "page_url": "syllabus", "title": "Syllabus Again"},
+		}},
+	}
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request (duplicate skipped), got %d", state.reqCount.Load())
+	}
+}
+
+func TestFetchPagesFromModules_FetchErrorIncludesStub(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/pages/forbidden", 403, map[string]any{
+		"errors": []map[string]any{{"message": "forbidden"}},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := moduleWithPageItems(
+		map[string]any{"type": "Page", "page_url": "forbidden", "title": "Forbidden Page"},
+	)
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules should not return error on fetch failure: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request, got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 1 {
+		t.Errorf("expected 1 page (stub), got %d", len(slot.items))
+	}
+}
+
+func TestFetchPagesFromModules_EmptyModules(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newPagesTestState([]any{})
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if state.reqCount.Load() != 0 {
+		t.Errorf("expected 0 requests, got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 0 {
+		t.Errorf("expected no pages for empty modules, got %v", slot.items)
+	}
+}
+
+func TestFetchPagesFromModules_SkipsEmptyPageURL(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := moduleWithPageItems(
+		map[string]any{"type": "Page", "page_url": "", "title": "Empty URL Page"},
+	)
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if state.reqCount.Load() != 0 {
+		t.Errorf("expected 0 requests (empty page_url skipped), got %d", state.reqCount.Load())
+	}
+}
+
+func TestFetchPagesFromModules_InvalidModuleType(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := []any{
+		"not a map",
+		42,
+		map[string]any{"id": "10", "name": "Empty Module"},
+		map[string]any{"id": "11", "name": "Bad Items", "items": "not an array"},
+	}
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if state.reqCount.Load() != 0 {
+		t.Errorf("expected 0 requests (invalid modules skipped), got %d", state.reqCount.Load())
+	}
+}
+
+func TestFetchPagesFromModules_InvalidItemType(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/pages/valid-page", 200, map[string]any{
+		"url": "valid-page", "title": "Valid Page", "body": "<p>Content</p>",
+		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := moduleWithPageItems(
+		"not a map",
+		42,
+		map[string]any{"type": "Page", "page_url": "valid-page", "title": "Valid Page"},
+	)
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if state.reqCount.Load() != 1 {
+		t.Errorf("expected 1 request (invalid items skipped), got %d", state.reqCount.Load())
+	}
+	if len(slot.items) != 1 {
+		t.Errorf("expected 1 page, got %d", len(slot.items))
+	}
+}
+
+func TestFetchPagesFromModules_SinceFilter(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	mock.On("GET", "/api/v1/courses/1/pages/old-page", 200, map[string]any{
+		"url": "old-page", "title": "Old Page", "body": "<p>Old</p>",
+		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-10T00:00:00Z",
+	})
+	mock.On("GET", "/api/v1/courses/1/pages/new-page", 200, map[string]any{
+		"url": "new-page", "title": "New Page", "body": "<p>New</p>",
+		"published": true, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-06-10T00:00:00Z",
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	modules := moduleWithPageItems(
+		map[string]any{"type": "Page", "page_url": "old-page", "title": "Old Page"},
+		map[string]any{"type": "Page", "page_url": "new-page", "title": "New Page"},
+	)
+	state := newPagesTestState(modules)
+	slot := &sectionSlot{}
+
+	since, _ := time.Parse(time.RFC3339, "2026-04-01T00:00:00Z")
+	err := fetchPagesFromModules(context.Background(), client, "1", since, state, slot)
+	if err != nil {
+		t.Fatalf("fetchPagesFromModules failed: %v", err)
+	}
+	if len(slot.items) != 1 {
+		t.Fatalf("expected 1 page after since filter, got %d", len(slot.items))
+	}
+	page, ok := slot.items[0].(map[string]any)
+	if !ok {
+		t.Fatal("page is not a map")
+	}
+	if page["url"] != "new-page" {
+		t.Errorf("expected new-page, got %v", page["url"])
+	}
+}
+
+// --- concurrency ---
+
+func TestClampConcurrency(t *testing.T) {
+	cases := map[int]int{0: 4, -1: 4, 1: 1, 4: 4, 8: 8, 9: 8, 100: 8}
+	for in, want := range cases {
+		if got := clampConcurrency(in); got != want {
+			t.Errorf("clampConcurrency(%d) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestExportContext_ConcurrentMatchesSequential(t *testing.T) {
+	run := func(concurrency int) *ExportResult {
+		mock := testutil.NewMockCanvas()
+		defer mock.Close()
+		setupExportMock(mock)
+		cfg := &config.ResolvedConfig{BaseURL: mock.URL(), Token: "test-token", Profile: "default"}
+		result, err := ExportContext(context.Background(), canvas.NewClient(cfg.BaseURL, cfg.Token, "dev", 0, 0), "1", ExportContextOpts{Concurrency: concurrency})
+		if err != nil {
+			t.Fatalf("ExportContext concurrency=%d failed: %v", concurrency, err)
+		}
+		return result
+	}
+
+	seq := run(1)
+	par := run(8)
+
+	if len(seq.ExportMeta.SectionsSucceeded) != len(par.ExportMeta.SectionsSucceeded) {
+		t.Errorf("succeeded count differs: seq=%d par=%d", len(seq.ExportMeta.SectionsSucceeded), len(par.ExportMeta.SectionsSucceeded))
+	}
+	for i := range seq.ExportMeta.SectionsSucceeded {
+		if seq.ExportMeta.SectionsSucceeded[i] != par.ExportMeta.SectionsSucceeded[i] {
+			t.Errorf("section order differs at %d: seq=%q par=%q", i, seq.ExportMeta.SectionsSucceeded[i], par.ExportMeta.SectionsSucceeded[i])
+		}
+	}
+	if len(seq.Pages) != len(par.Pages) || len(seq.Modules) != len(par.Modules) || len(seq.Assignments) != len(par.Assignments) {
+		t.Error("section contents differ between sequential and concurrent runs")
+	}
+	if seq.ExportMeta.RequestCount != par.ExportMeta.RequestCount {
+		t.Errorf("request count differs: seq=%d par=%d", seq.ExportMeta.RequestCount, par.ExportMeta.RequestCount)
+	}
+}
+
+func TestExportContext_401CancelsExport(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	setupExportMock(mock)
+
+	mock.On("GET", "/api/v1/courses/1", 401, map[string]any{
+		"errors": []map[string]any{{"message": "unauthorized"}},
+	})
+
+	cfg := &config.ResolvedConfig{BaseURL: mock.URL(), Token: "test-token", Profile: "default"}
+	_, err := ExportContext(context.Background(), canvas.NewClient(cfg.BaseURL, cfg.Token, "dev", 0, 0), "1", ExportContextOpts{Concurrency: 4})
+	if err == nil {
+		t.Fatal("expected error on course 401, got nil")
+	}
+	if !isAuthError(err) {
+		t.Errorf("expected auth error, got: %v", err)
+	}
+}
+
+func TestNewCoursesExportContextCmd_ConcurrencyFlag(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	setupExportMock(mock)
+
+	cfg := &config.ResolvedConfig{BaseURL: mock.URL(), Token: "test-token", Profile: "default"}
+
+	var buf bytes.Buffer
+	cmd := newCoursesExportContextCmd()
+	cmd.SetContext(WithConfig(context.Background(), cfg))
+	cmd.SetOut(&buf)
+	_ = cmd.Flags().Set("course", "1")
+	_ = cmd.Flags().Set("include", "course,modules")
+	_ = cmd.Flags().Set("concurrency", "2")
+
+	if err := cmd.RunE(cmd, nil); err != nil {
+		t.Fatalf("export-context --concurrency failed: %v", err)
+	}
+
+	var result ExportResult
+	if err := json.Unmarshal(buf.Bytes(), &result); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if len(result.ExportMeta.SectionsSucceeded) != 2 {
+		t.Errorf("expected 2 sections succeeded, got %d", len(result.ExportMeta.SectionsSucceeded))
+	}
+}
+
+func BenchmarkExportContext(b *testing.B) {
+	for _, concurrency := range []int{1, 4} {
+		b.Run(fmt.Sprintf("concurrency=%d", concurrency), func(b *testing.B) {
+			mock := testutil.NewMockCanvas()
+			defer mock.Close()
+			setupExportMock(mock)
+			client := canvas.NewClient(mock.URL(), "test-token", "dev", 0, 0)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := ExportContext(context.Background(), client, "1", ExportContextOpts{Concurrency: concurrency}); err != nil {
+					b.Fatalf("ExportContext failed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestExportContext_DuplicateSectionsNoPanic(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	setupExportMock(mock)
+
+	cfg := &config.ResolvedConfig{BaseURL: mock.URL(), Token: "test-token", Profile: "default"}
+	result, err := ExportContext(context.Background(), canvas.NewClient(cfg.BaseURL, cfg.Token, "dev", 0, 0), "1", ExportContextOpts{
+		Include: []string{"modules", "modules", "pages", "pages"},
+	})
+	if err != nil {
+		t.Fatalf("ExportContext with duplicate sections failed: %v", err)
+	}
+	if len(result.ExportMeta.SectionsRequested) != 2 {
+		t.Errorf("expected duplicate sections deduped to 2, got %v", result.ExportMeta.SectionsRequested)
+	}
+	if len(result.Modules) != 2 {
+		t.Errorf("expected 2 modules, got %d", len(result.Modules))
+	}
+}
+
+func TestExportContext_Pages401DoesNotFallBack(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	setupExportMock(mock)
+
+	mock.On("GET", "/api/v1/courses/1/pages", 401, map[string]any{
+		"errors": []map[string]any{{"message": "unauthorized"}},
+	})
+
+	cfg := &config.ResolvedConfig{BaseURL: mock.URL(), Token: "test-token", Profile: "default"}
+	_, err := ExportContext(context.Background(), canvas.NewClient(cfg.BaseURL, cfg.Token, "dev", 0, 0), "1", ExportContextOpts{
+		Include: []string{"pages", "modules"},
+	})
+	if err == nil {
+		t.Fatal("expected auth error when pages list returns 401, got nil")
+	}
+	if !isAuthError(err) {
+		t.Errorf("expected authError, got %T: %v", err, err)
 	}
 }
