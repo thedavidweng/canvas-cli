@@ -508,6 +508,80 @@ func TestSubmissionsDownload_Concurrency(t *testing.T) {
 	}
 }
 
+func TestSubmissionsDownload_CollidingAttachmentsSerialized(t *testing.T) {
+	tests := []struct {
+		name         string
+		noOverwrite  bool
+		wantContent  string
+		wantStatuses []string
+	}{
+		{name: "overwrite keeps later attachment", noOverwrite: false, wantContent: "second", wantStatuses: []string{"ok", "ok"}},
+		{name: "no-overwrite skips later attachment", noOverwrite: true, wantContent: "first", wantStatuses: []string{"ok", "skipped"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/courses/1/assignments/10/submissions":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"id": "500", "user_id": "42", "assignment_id": "10",
+							"workflow_state": "submitted",
+							"user":           map[string]any{"id": "42", "name": "Alice Smith", "sortable_name": "Smith, Alice"},
+							"attachments": []map[string]any{
+								{"id": "100", "filename": "essay.txt", "url": fmt.Sprintf("http://%s/files/100/download", r.Host), "size": 5},
+								{"id": "101", "filename": "essay.txt", "url": fmt.Sprintf("http://%s/files/101/download", r.Host), "size": 6},
+							},
+						},
+					})
+				case "/files/100/download":
+					time.Sleep(50 * time.Millisecond)
+					_, _ = w.Write([]byte("first"))
+				case "/files/101/download":
+					_, _ = w.Write([]byte("second"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)
+			outDir := t.TempDir()
+
+			_, err := DownloadSubmissions(context.Background(), client, "1", "10", outDir, DownloadOptions{NoOverwrite: tt.noOverwrite, Concurrency: 2})
+			if err != nil {
+				t.Fatalf("DownloadSubmissions: %v", err)
+			}
+
+			content, err := os.ReadFile(filepath.Join(outDir, "10", "Smith, Alice_42", "500_essay.txt"))
+			if err != nil {
+				t.Fatalf("read downloaded file: %v", err)
+			}
+			if string(content) != tt.wantContent {
+				t.Errorf("downloaded content = %q, want %q", content, tt.wantContent)
+			}
+
+			manifestData, err := os.ReadFile(filepath.Join(outDir, "10", "manifest.json"))
+			if err != nil {
+				t.Fatalf("read manifest.json: %v", err)
+			}
+			var entries []ManifestEntry
+			if err := json.Unmarshal(manifestData, &entries); err != nil {
+				t.Fatalf("parse manifest.json: %v", err)
+			}
+			if len(entries) != len(tt.wantStatuses) {
+				t.Fatalf("manifest has %d entries, want %d", len(entries), len(tt.wantStatuses))
+			}
+			for i, wantStatus := range tt.wantStatuses {
+				if entries[i].DownloadStatus != wantStatus {
+					t.Errorf("entry[%d].DownloadStatus = %q, want %q", i, entries[i].DownloadStatus, wantStatus)
+				}
+			}
+		})
+	}
+}
+
 func TestSubmissionsDownload_ManifestOrderDeterministic(t *testing.T) {
 	server, _ := newSubmissionDownloadServer(t, 6, 5*time.Millisecond)
 	client := canvas.NewClient(server.URL, "tok", "dev", 0, 0)

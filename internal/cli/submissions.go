@@ -322,6 +322,7 @@ type submissionDownloadJob struct {
 	att       *canvas.Attachment
 	localDir  string
 	localPath string
+	waitFor   <-chan struct{}
 }
 
 func DownloadSubmissions(ctx context.Context, client *canvas.Client, courseID, assignmentID, outDir string, opts DownloadOptions) (*DownloadResult, error) {
@@ -384,16 +385,32 @@ func DownloadSubmissions(ctx context.Context, client *canvas.Client, courseID, a
 		concurrency = 8
 	}
 
+	done := make([]chan struct{}, len(jobs))
+	for i := range done {
+		done[i] = make(chan struct{})
+	}
+	lastJobByPath := make(map[string]int, len(jobs))
+	for i := range jobs {
+		if previous, ok := lastJobByPath[jobs[i].localPath]; ok {
+			jobs[i].waitFor = done[previous]
+		}
+		lastJobByPath[jobs[i].localPath] = i
+	}
+
 	jobErrors := make([]error, len(jobs))
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
 	for i := range jobs {
 		job := jobs[i]
+		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
+			if job.waitFor != nil {
+				<-job.waitFor
+			}
+			defer close(done[job.index])
 
 			entry := &entries[job.index]
 			if opts.NoOverwrite {
