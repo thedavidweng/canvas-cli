@@ -521,6 +521,15 @@ func TestSubmissionsDownload_FailedDownloadPreservesExistingFile(t *testing.T) {
 	if string(content) != "original" {
 		t.Errorf("existing file content = %q, want %q", content, "original")
 	}
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(existingPath)
+		if statErr != nil {
+			t.Fatalf("stat existing file: %v", statErr)
+		}
+		if got := info.Mode().Perm(); got != 0o644 {
+			t.Errorf("existing file mode = %o, want %o", got, 0o644)
+		}
+	}
 }
 
 func TestDownloadAttachment_LongFilename(t *testing.T) {
@@ -562,8 +571,34 @@ func TestDownloadAttachment_FileMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat downloaded file: %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o644 {
-		t.Errorf("file mode = %o, want %o", got, 0o644)
+	probePath := filepath.Join(t.TempDir(), "probe")
+	probe, err := os.OpenFile(probePath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		t.Fatalf("create permission probe: %v", err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatalf("close permission probe: %v", err)
+	}
+	probeInfo, err := os.Stat(probePath)
+	if err != nil {
+		t.Fatalf("stat permission probe: %v", err)
+	}
+	if got, want := info.Mode().Perm(), probeInfo.Mode().Perm(); got != want {
+		t.Errorf("file mode = %o, want %o", got, want)
+	}
+
+	if err := os.Chmod(localPath, 0o600); err != nil {
+		t.Fatalf("chmod first download: %v", err)
+	}
+	if err := downloadAttachment(context.Background(), canvas.NewClient(server.URL, "tok", "dev", 0, 0), att, localPath); err != nil {
+		t.Fatalf("replace existing download: %v", err)
+	}
+	info, err = os.Stat(localPath)
+	if err != nil {
+		t.Fatalf("stat replacement: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("replacement mode = %o, want %o", got, 0o600)
 	}
 }
 

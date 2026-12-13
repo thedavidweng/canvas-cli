@@ -498,14 +498,19 @@ func writeSubmissionManifests(assignDir string, entries []ManifestEntry) (string
 }
 
 func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.Attachment, localPath string) error {
-	f, err := os.CreateTemp(filepath.Dir(localPath), ".canvas-download-*")
+	targetDir := filepath.Dir(localPath)
+	stagingDir, err := os.MkdirTemp(targetDir, ".canvas-download-")
+	if err != nil {
+		return fmt.Errorf("create staging directory: %w", err)
+	}
+	defer func() {
+		_ = os.Remove(stagingDir)
+	}()
+
+	tempPath := filepath.Join(stagingDir, "attachment")
+	f, err := os.OpenFile(tempPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return fmt.Errorf("create file: %w", err)
-	}
-	tempPath := f.Name()
-	mode := os.FileMode(0o644)
-	if info, statErr := os.Stat(localPath); statErr == nil {
-		mode = info.Mode().Perm()
 	}
 	completed := false
 	defer func() {
@@ -514,8 +519,10 @@ func downloadAttachment(ctx context.Context, client *canvas.Client, att *canvas.
 			_ = os.Remove(tempPath)
 		}
 	}()
-	if err := f.Chmod(mode); err != nil {
-		return fmt.Errorf("set file permissions: %w", err)
+	if info, statErr := os.Stat(localPath); statErr == nil {
+		if err := f.Chmod(info.Mode().Perm()); err != nil {
+			return fmt.Errorf("set file permissions: %w", err)
+		}
 	}
 
 	if err := canvas.DownloadURL(ctx, client, att.URL, f); err != nil {
