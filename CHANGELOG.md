@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.5](https://github.com/thedavidweng/canvas-cli/compare/v0.5.4...v0.5.5) (2026-12-13)
+
+
+### Performance
+
+* **canvas:** unify pagination and decode typed pages ([#71](https://github.com/thedavidweng/canvas-cli/issues/71)) ([816fb38](https://github.com/thedavidweng/canvas-cli/commit/816fb388353b59a88c3c58dcf7465904b8466809))
+
 ## [0.5.4](https://github.com/thedavidweng/canvas-cli/compare/v0.5.3...v0.5.4) (2026-12-07)
 
 
