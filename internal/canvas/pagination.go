@@ -6,8 +6,24 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+// parallelPageConcurrency bounds the worker pool used for numbered parallel
+// pagination. Values outside [1,8] are clamped.
+var parallelPageConcurrency = 4
+
+func clampConcurrency(n int) int {
+	if n < 1 {
+		return 1
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
 
 // PaginationMeta captures pagination statistics for a request.
 type PaginationMeta struct {
@@ -83,6 +99,7 @@ func paginatePages(ctx context.Context, client *Client, path string, query url.V
 
 	currentPath := path
 	var nextAbsoluteURL string
+	firstPage := true
 
 	for {
 		select {
@@ -129,9 +146,17 @@ func paginatePages(ctx context.Context, client *Client, path string, query url.V
 			break
 		}
 
-		nextURL := ParseLinkHeader(linkHeader)["next"]
+		links := ParseLinkHeader(linkHeader)
+		nextURL := links["next"]
 		if nextURL == "" {
 			break
+		}
+
+		if firstPage {
+			firstPage = false
+			if handled, err := tryParallelNumbered(ctx, client, links["last"], nextURL, limit, pageSize, &meta, handlePage); handled {
+				return meta, err
+			}
 		}
 
 		parsed, err := url.Parse(nextURL)
@@ -155,6 +180,150 @@ func paginatePages(ctx context.Context, client *Client, path string, query url.V
 	}
 
 	return meta, nil
+}
+
+// numberedLastPage extracts the page number from a rel="last" URL, if the URL
+// uses numbered pagination (a positive integer `page` query parameter).
+func numberedLastPage(lastURL string) (int, bool) {
+	parsed, err := url.Parse(lastURL)
+	if err != nil {
+		return 0, false
+	}
+	page, err := strconv.Atoi(parsed.Query().Get("page"))
+	if err != nil || page < 1 {
+		return 0, false
+	}
+	return page, true
+}
+
+// tryParallelNumbered fetches pages 2..lastPage concurrently when the endpoint
+// uses numbered pagination (rel="last" with a page parameter). It reports
+// handled=false when parallel pagination does not apply and the caller should
+// fall back to the serial loop: no rel="last", an unparseable page number, or
+// a positive limit that fits within one extra page.
+func tryParallelNumbered(ctx context.Context, client *Client, lastURL, nextURL string, limit, pageSize int, meta *PaginationMeta, handlePage pageHandler) (bool, error) {
+	if lastURL == "" {
+		return false, nil
+	}
+	lastPage, ok := numberedLastPage(lastURL)
+	if !ok || lastPage < 2 {
+		return false, nil
+	}
+	if limit > 0 && pageSize > 0 && limit <= pageSize {
+		return false, nil
+	}
+	if limit > 0 && pageSize > 0 {
+		if needed := (limit + pageSize - 1) / pageSize; lastPage > needed {
+			lastPage = needed
+		}
+		if lastPage < 2 {
+			return false, nil
+		}
+	}
+
+	template, err := url.Parse(nextURL)
+	if err != nil {
+		return false, nil
+	}
+	absolute := template.Scheme != "" && template.Host != ""
+
+	return true, fetchNumberedPagesParallel(ctx, client, template, absolute, lastPage, meta, handlePage)
+}
+
+type pageFetchResult struct {
+	resp *http.Response
+	err  error
+}
+
+// fetchNumberedPagesParallel fetches pages 2..lastPage with a bounded worker
+// pool and feeds the responses to handlePage in strict page order, so item
+// ordering, limit truncation and first-in-page-order error reporting match the
+// serial loop.
+func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *url.URL, absolute bool, lastPage int, meta *PaginationMeta, handlePage pageHandler) error {
+	pageCount := lastPage - 1
+	workers := clampConcurrency(parallelPageConcurrency)
+	if workers > pageCount {
+		workers = pageCount
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+
+	chans := make([]chan pageFetchResult, pageCount)
+	for i := range chans {
+		chans[i] = make(chan pageFetchResult, 1)
+	}
+
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	var countMu sync.Mutex
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for page := range jobs {
+				u := *template
+				q := u.Query()
+				q.Set("page", strconv.Itoa(page))
+				u.RawQuery = q.Encode()
+
+				var resp *http.Response
+				var err error
+				if absolute {
+					resp, err = client.DoURL(ctx, "GET", u.String(), nil)
+				} else {
+					resp, err = client.Do(ctx, "GET", u.Path, u.Query(), nil)
+				}
+				if err == nil {
+					countMu.Lock()
+					meta.RequestCount++
+					countMu.Unlock()
+				}
+				chans[page-2] <- pageFetchResult{resp: resp, err: err}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for page := 2; page <= lastPage; page++ {
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- page:
+			}
+		}
+	}()
+	for i := 0; i < pageCount; i++ {
+		result := <-chans[i]
+		if result.err != nil {
+			return fmt.Errorf("pagination request failed: %w", result.err)
+		}
+
+		resp := result.resp
+		if resp.StatusCode >= 400 {
+			var baseURL string
+			if client.cookie != "" && client.token == "" {
+				baseURL = client.baseURL
+			}
+			env := NormalizeError(resp, "GET", baseURL)
+			resp.Body.Close()
+			return fmt.Errorf("api error (status %d): %s", env.Error.Status, env.Error.Message)
+		}
+
+		totalItems, done, err := handlePage(resp)
+		resp.Body.Close()
+		meta.TotalItems = totalItems
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+	}
+	return nil
 }
 
 // Paginate auto-paginates a Canvas list endpoint and decodes all items.

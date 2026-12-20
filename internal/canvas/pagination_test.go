@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -353,5 +354,229 @@ func TestPaginateContextCancellation(t *testing.T) {
 	_, _, err := Paginate[item](ctx, c, "/api/v1/items", nil, 0, 100)
 	if err == nil {
 		t.Fatal("expected error from canceled context, got nil")
+	}
+}
+
+func parallelTestServer(t *testing.T, totalPages, failPage int) *httptest.Server {
+	t.Helper()
+	type item struct {
+		ID string `json:"id"`
+	}
+	_ = item{}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			_, _ = fmt.Sscanf(p, "%d", &page)
+		}
+		if page == failPage {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"boom"}`))
+			return
+		}
+		base := "/api/v1/items?per_page=2"
+		if page < totalPages {
+			w.Header().Set("Link", fmt.Sprintf(`<%s&page=%d>; rel="next", <%s&page=%d>; rel="last"`, base, page+1, base, totalPages))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		items := make([]map[string]string, 0, 2)
+		for i := 0; i < 2; i++ {
+			items = append(items, map[string]string{"id": fmt.Sprintf("p%d-%d", page, i)})
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+}
+
+func TestPaginateParallelPreservesOrder(t *testing.T) {
+	type item struct {
+		ID string `json:"id"`
+	}
+	srv := parallelTestServer(t, 6, 0)
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	items, meta, err := Paginate[item](context.Background(), c, "/api/v1/items", nil, 0, 100)
+	if err != nil {
+		t.Fatalf("Paginate() error: %v", err)
+	}
+	if len(items) != 12 {
+		t.Fatalf("len(items) = %d, want 12", len(items))
+	}
+	for i, it := range items {
+		page := i/2 + 1
+		want := fmt.Sprintf("p%d-%d", page, i%2)
+		if it.ID != want {
+			t.Errorf("items[%d].ID = %q, want %q (order not preserved)", i, it.ID, want)
+		}
+	}
+	if meta.RequestCount != 6 {
+		t.Errorf("RequestCount = %d, want 6", meta.RequestCount)
+	}
+	if meta.TotalItems != 12 {
+		t.Errorf("TotalItems = %d, want 12", meta.TotalItems)
+	}
+}
+
+func TestPaginateParallelErrorInPageOrder(t *testing.T) {
+	type item struct {
+		ID string `json:"id"`
+	}
+	srv := parallelTestServer(t, 6, 3)
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	_, _, err := Paginate[item](context.Background(), c, "/api/v1/items", nil, 0, 100)
+	if err == nil {
+		t.Fatal("expected error from failing page 3")
+	}
+	if !strings.Contains(err.Error(), "api error") {
+		t.Errorf("error = %q, want it to contain 'api error'", err.Error())
+	}
+}
+
+func TestPaginateParallelRespectsLimit(t *testing.T) {
+	type item struct {
+		ID string `json:"id"`
+	}
+	srv := parallelTestServer(t, 10, 0)
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	items, meta, err := Paginate[item](context.Background(), c, "/api/v1/items", nil, 5, 100)
+	if err != nil {
+		t.Fatalf("Paginate() error: %v", err)
+	}
+	if len(items) != 5 {
+		t.Errorf("len(items) = %d, want 5", len(items))
+	}
+	if meta.TotalItems != 5 {
+		t.Errorf("TotalItems = %d, want 5", meta.TotalItems)
+	}
+	for i, it := range items {
+		page := i/2 + 1
+		want := fmt.Sprintf("p%d-%d", page, i%2)
+		if it.ID != want {
+			t.Errorf("items[%d].ID = %q, want %q", i, it.ID, want)
+		}
+	}
+}
+
+func TestPaginateParallelSmallLimitFallsBackToSerial(t *testing.T) {
+	type item struct {
+		ID string `json:"id"`
+	}
+	reqCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount++
+		page := 1
+		if p := r.URL.Query().Get("page"); p != "" {
+			_, _ = fmt.Sscanf(p, "%d", &page)
+		}
+		if page < 5 {
+			w.Header().Set("Link", fmt.Sprintf(`</api/v1/items?per_page=100&page=%d>; rel="next", </api/v1/items?per_page=100&page=5>; rel="last"`, page+1))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]item{{ID: fmt.Sprintf("p%d", page)}})
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	// limit 2 <= pageSize 100: serial path, stops as soon as limit met.
+	items, _, err := Paginate[item](context.Background(), c, "/api/v1/items", nil, 2, 100)
+	if err != nil {
+		t.Fatalf("Paginate() error: %v", err)
+	}
+	if len(items) != 2 {
+		t.Errorf("len(items) = %d, want 2", len(items))
+	}
+	if reqCount != 2 {
+		t.Errorf("request count = %d, want 2 (serial stops early)", reqCount)
+	}
+}
+
+func TestPaginateBookmarkPaginationStaysSerial(t *testing.T) {
+	type item struct {
+		ID string `json:"id"`
+	}
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+		defer func() { mu.Lock(); inFlight--; mu.Unlock() }()
+		time.Sleep(20 * time.Millisecond)
+		page := r.URL.Query().Get("page")
+		if page == "" {
+			w.Header().Set("Link", `</api/v1/items?page=abc123>; rel="next"`)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]item{{ID: "x"}})
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	items, meta, err := Paginate[item](context.Background(), c, "/api/v1/items", nil, 0, 100)
+	if err != nil {
+		t.Fatalf("Paginate() error: %v", err)
+	}
+	if len(items) != 2 {
+		t.Errorf("len(items) = %d, want 2", len(items))
+	}
+	if meta.RequestCount != 2 {
+		t.Errorf("RequestCount = %d, want 2", meta.RequestCount)
+	}
+	if maxInFlight != 1 {
+		t.Errorf("maxInFlight = %d, want 1 (opaque bookmark pagination must be serial)", maxInFlight)
+	}
+}
+
+func TestPaginateParallelContextCancellation(t *testing.T) {
+	type item struct {
+		ID string `json:"id"`
+	}
+	srv := parallelTestServer(t, 8, 0)
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := Paginate[item](ctx, c, "/api/v1/items", nil, 0, 100)
+	if err == nil {
+		t.Fatal("expected error from canceled context")
+	}
+}
+
+func TestNumberedLastPage(t *testing.T) {
+	cases := []struct {
+		url  string
+		page int
+		ok   bool
+	}{
+		{"https://x/api/v1/items?page=5&per_page=100", 5, true},
+		{"https://x/api/v1/items?per_page=100&page=12", 12, true},
+		{"/api/v1/items?page=3", 3, true},
+		{"https://x/api/v1/items?page=abc", 0, false},
+		{"https://x/api/v1/items?per_page=100", 0, false},
+		{"https://x/api/v1/items?page=0", 0, false},
+		{"://bad-url", 0, false},
+	}
+	for _, tc := range cases {
+		page, ok := numberedLastPage(tc.url)
+		if page != tc.page || ok != tc.ok {
+			t.Errorf("numberedLastPage(%q) = %d, %v; want %d, %v", tc.url, page, ok, tc.page, tc.ok)
+		}
+	}
+}
+
+func TestClampConcurrency(t *testing.T) {
+	for in, want := range map[int]int{0: 1, -5: 1, 1: 1, 4: 4, 8: 8, 12: 8} {
+		if got := clampConcurrency(in); got != want {
+			t.Errorf("clampConcurrency(%d) = %d, want %d", in, got, want)
+		}
 	}
 }

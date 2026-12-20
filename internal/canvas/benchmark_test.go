@@ -77,3 +77,77 @@ func BenchmarkPaginateInto(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkPaginateParallel(b *testing.B) {
+	type item struct {
+		ID   int    `json:"id"`
+		Name string `json:"name"`
+	}
+
+	const totalPages = 10
+	const perPage = 100
+	const latency = 50 * time.Millisecond
+
+	pagePayload := func(page int) []byte {
+		var buf bytes.Buffer
+		buf.WriteByte('[')
+		for i := 0; i < perPage; i++ {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			fmt.Fprintf(&buf, `{"id":%d,"name":"item-%d-%d"}`, (page-1)*perPage+i+1, page, i)
+		}
+		buf.WriteByte(']')
+		return buf.Bytes()
+	}
+
+	makeTransport := func(numbered bool) benchmarkRoundTripper {
+		return func(req *http.Request) (*http.Response, error) {
+			time.Sleep(latency)
+			page := 1
+			if p := req.URL.Query().Get("page"); p != "" {
+				_, _ = fmt.Sscanf(p, "%d", &page)
+			}
+			header := make(http.Header)
+			base := "https://canvas.example.com/api/v1/items?per_page=100"
+			if page < totalPages {
+				if numbered {
+					header.Set("Link", fmt.Sprintf(`<%s&page=%d>; rel="next", <%s&page=%d>; rel="last"`, base, page+1, base, totalPages))
+				} else {
+					header.Set("Link", fmt.Sprintf(`<%s&page=%d>; rel="next"`, base, page+1))
+				}
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     header,
+				Body:       io.NopCloser(bytes.NewReader(pagePayload(page))),
+				Request:    req,
+			}, nil
+		}
+	}
+
+	run := func(b *testing.B, numbered bool, concurrency int) {
+		client := NewClient("https://canvas.example.com", "tok", "bench", time.Minute, 0)
+		client.SetHTTPClient(&http.Client{Transport: makeTransport(numbered)})
+		prev := parallelPageConcurrency
+		parallelPageConcurrency = concurrency
+		defer func() { parallelPageConcurrency = prev }()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var items []item
+			meta, err := paginateInto(context.Background(), client, "/api/v1/items", nil, 0, 100, &items)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(items) != totalPages*perPage {
+				b.Fatalf("len(items) = %d, want %d", len(items), totalPages*perPage)
+			}
+			if meta.RequestCount != totalPages {
+				b.Fatalf("RequestCount = %d, want %d", meta.RequestCount, totalPages)
+			}
+		}
+	}
+
+	b.Run("serial", func(b *testing.B) { run(b, false, 4) })
+	b.Run("parallel-conc4", func(b *testing.B) { run(b, true, 4) })
+}
