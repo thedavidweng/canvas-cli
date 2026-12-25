@@ -1,6 +1,7 @@
 package canvas
 
 import (
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
@@ -75,7 +76,9 @@ func backoffDelay(attempt int) time.Duration {
 	maxDelay := float64(30 * time.Second)
 
 	delay := maxDelay
-	if attempt < 5 {
+	if attempt < 0 {
+		delay = base * math.Pow(2, float64(attempt))
+	} else if attempt < 5 {
 		delay = base * float64(int64(1)<<attempt)
 	}
 
