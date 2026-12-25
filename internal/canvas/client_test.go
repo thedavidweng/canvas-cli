@@ -2,12 +2,16 @@ package canvas
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -16,6 +20,60 @@ func TestNewClient_NegativeRetriesClamped(t *testing.T) {
 	c := NewClient("https://canvas.example.com", "tok", "0.1.0", 5*time.Second, -3)
 	if c.retries != 0 {
 		t.Errorf("retries = %d, want 0 (negative value clamped)", c.retries)
+	}
+}
+
+func TestNewClientSharedTransport(t *testing.T) {
+	c := NewClient("https://canvas.example.com", "tok", "0.1.0", 5*time.Second, 0)
+	transport, ok := c.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport = %T, want *http.Transport", c.httpClient.Transport)
+	}
+	if transport.MaxIdleConns != 100 {
+		t.Errorf("MaxIdleConns = %d, want 100", transport.MaxIdleConns)
+	}
+	if transport.MaxIdleConnsPerHost < 8 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want >= 8", transport.MaxIdleConnsPerHost)
+	}
+	if transport.IdleConnTimeout == 0 {
+		t.Error("IdleConnTimeout is zero")
+	}
+	if !transport.ForceAttemptHTTP2 {
+		t.Error("ForceAttemptHTTP2 is false")
+	}
+	if c.cookieHTTPClient.Transport != c.httpClient.Transport {
+		t.Error("cookie and token clients do not share the transport")
+	}
+}
+
+func TestSetHTTPClient_CookieAuth_ComposesRedirectPolicy(t *testing.T) {
+	finalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer finalSrv.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", finalSrv.URL+"/api/v1/test")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "", "0.1.0", 5*time.Second, 0).WithCookie("cookie", "csrf")
+	c.SetHTTPClient(&http.Client{
+		Transport: srv.Client().Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Timeout: 5 * time.Second,
+	})
+
+	resp, err := c.Do(context.Background(), http.MethodGet, "/api/v1/test", nil, nil)
+	if err != nil {
+		t.Fatalf("Do() error: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusFound)
 	}
 }
 
@@ -1072,5 +1130,59 @@ func TestIntegration_CookieAuth_NoRetryOn401(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+	}
+}
+
+func BenchmarkCookieAuthKeepAlive100(b *testing.B) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
+
+	originalTransport := http.DefaultTransport
+	defaultTransport, ok := originalTransport.(*http.Transport)
+	if !ok {
+		b.Fatalf("http.DefaultTransport = %T, want *http.Transport", originalTransport)
+	}
+	tlsTransport := defaultTransport.Clone()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	tlsTransport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	http.DefaultTransport = tlsTransport
+	defer func() { http.DefaultTransport = originalTransport }()
+
+	c := NewClient(srv.URL, "", "bench", 5*time.Second, 0).WithCookie("canvas_session=abc", "")
+	ctx := context.Background()
+
+	b.ResetTimer()
+	for range b.N {
+		errCh := make(chan error, 100)
+		for round := 0; round < 10; round++ {
+			var wg sync.WaitGroup
+			for req := 0; req < 10; req++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					resp, err := c.Do(ctx, http.MethodGet, "/api/v1/users/self", nil, nil)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}()
+			}
+			wg.Wait()
+		}
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 }

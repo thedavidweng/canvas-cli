@@ -178,6 +178,13 @@ func TestShouldRetry_5xxWithRetryAfter(t *testing.T) {
 	}
 }
 
+func TestBackoffDelay_NegativeAttempt(t *testing.T) {
+	delay := backoffDelay(-1)
+	if delay < 500*time.Millisecond || delay > 625*time.Millisecond {
+		t.Errorf("backoffDelay(-1) = %v, want within [500ms, 625ms]", delay)
+	}
+}
+
 func TestBackoffDelay_MaxCap(t *testing.T) {
 	// Very high attempt should cap at 30s + jitter.
 	delay := backoffDelay(20)

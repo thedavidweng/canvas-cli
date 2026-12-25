@@ -14,16 +14,17 @@ import (
 
 // Client is the HTTP client for the Canvas API.
 type Client struct {
-	httpClient *http.Client
-	baseURL    string
-	token      string
-	cookie     string
-	csrfToken  string
-	csrfCached string
-	csrfMu     sync.Mutex // guards csrfCached
-	userAgent  string
-	version    string
-	retries    int
+	httpClient       *http.Client
+	cookieHTTPClient *http.Client
+	baseURL          string
+	token            string
+	cookie           string
+	csrfToken        string
+	csrfCached       string
+	csrfMu           sync.Mutex // guards csrfCached
+	userAgent        string
+	version          string
+	retries          int
 }
 
 // NewClient creates a new Canvas API client.
@@ -32,14 +33,32 @@ func NewClient(baseURL, token, version string, timeout time.Duration, retries in
 	if retries < 0 {
 		retries = 0
 	}
-	return &Client{
-		httpClient: &http.Client{Timeout: timeout},
+	transport := newCanvasTransport()
+	hc := &http.Client{Transport: transport, Timeout: timeout}
+	c := &Client{
+		httpClient: hc,
 		baseURL:    trimmed,
 		token:      token,
 		userAgent:  "canvas-cli/" + version + " (+https://github.com/thedavidweng/canvas-cli)",
 		version:    version,
 		retries:    retries,
 	}
+	c.cookieHTTPClient = c.newCookieHTTPClient(hc)
+	return c
+}
+
+func newCanvasTransport() *http.Transport {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	transport.MaxIdleConns = 100
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ForceAttemptHTTP2 = true
+	return transport
 }
 
 // WithCookie sets cookie-based authentication on the client. If token is also
@@ -55,6 +74,28 @@ func (c *Client) WithCookie(cookie, csrfToken string) *Client {
 // configuring custom redirect policies (e.g., for file uploads).
 func (c *Client) SetHTTPClient(hc *http.Client) {
 	c.httpClient = hc
+	c.cookieHTTPClient = c.newCookieHTTPClient(hc)
+}
+
+func (c *Client) newCookieHTTPClient(hc *http.Client) *http.Client {
+	return &http.Client{
+		Transport:     hc.Transport,
+		CheckRedirect: c.composeCookieRedirectPolicy(hc.CheckRedirect),
+		Jar:           hc.Jar,
+		Timeout:       hc.Timeout,
+	}
+}
+
+func (c *Client) composeCookieRedirectPolicy(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if err := c.cookieAuthRedirectPolicy(req, via); err != nil {
+			return err
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		return nil
+	}
 }
 
 // Do executes an HTTP request with automatic retry for transient failures.
@@ -208,17 +249,12 @@ func applyCustomHeaders(req *http.Request, headers http.Header) {
 	}
 }
 
-// doRequest sends req through the appropriate HTTP client. When cookie auth is
-// active, a per-request client with a credential-stripping redirect policy is
-// used to avoid mutating the shared client.
+// doRequest sends req through the appropriate HTTP client. Cookie auth uses a
+// client whose credential-stripping redirect policy is installed once.
 func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 	hc := c.httpClient
 	if c.cookie != "" && c.token == "" {
-		hc = &http.Client{
-			Transport:     c.httpClient.Transport,
-			CheckRedirect: c.cookieAuthRedirectPolicy,
-			Timeout:       c.httpClient.Timeout,
-		}
+		hc = c.cookieHTTPClient
 	}
 
 	resp, err := hc.Do(req)
