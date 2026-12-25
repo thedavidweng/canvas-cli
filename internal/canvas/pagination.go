@@ -196,11 +196,12 @@ func numberedLastPage(lastURL string) (int, bool) {
 	return page, true
 }
 
-// tryParallelNumbered fetches pages 2..lastPage concurrently when the endpoint
+// tryParallelNumbered fetches the remaining pages concurrently when the endpoint
 // uses numbered pagination (rel="last" with a page parameter). It reports
 // handled=false when parallel pagination does not apply and the caller should
-// fall back to the serial loop: no rel="last", an unparseable page number, or
-// a positive limit that fits within one extra page.
+// fall back to the serial loop: no rel="last", an unparseable page number, a
+// next link that is not a later numbered page, or a positive limit that fits
+// within one extra page.
 func tryParallelNumbered(ctx context.Context, client *Client, lastURL, nextURL string, limit, pageSize int, meta *PaginationMeta, handlePage pageHandler) (bool, error) {
 	if lastURL == "" {
 		return false, nil
@@ -212,22 +213,23 @@ func tryParallelNumbered(ctx context.Context, client *Client, lastURL, nextURL s
 	if limit > 0 && pageSize > 0 && limit <= pageSize {
 		return false, nil
 	}
-	if limit > 0 && pageSize > 0 {
-		if needed := (limit + pageSize - 1) / pageSize; lastPage > needed {
-			lastPage = needed
-		}
-		if lastPage < 2 {
-			return false, nil
-		}
-	}
 
 	template, err := url.Parse(nextURL)
 	if err != nil {
 		return false, nil
 	}
+	// Continue from the page the next link points at, which is not page 2
+	// when the caller started at a later page (for example --query page=3).
+	startPage, err := strconv.Atoi(template.Query().Get("page"))
+	if err != nil || startPage < 2 {
+		return false, nil
+	}
+	if startPage > lastPage {
+		return false, nil
+	}
 	absolute := template.Scheme != "" && template.Host != ""
 
-	return true, fetchNumberedPagesParallel(ctx, client, template, absolute, lastPage, meta, handlePage)
+	return true, fetchNumberedPagesParallel(ctx, client, template, absolute, startPage, lastPage, meta, handlePage)
 }
 
 type pageFetchResult struct {
@@ -235,12 +237,15 @@ type pageFetchResult struct {
 	err  error
 }
 
-// fetchNumberedPagesParallel fetches pages 2..lastPage with a bounded worker
-// pool and feeds the responses to handlePage in strict page order, so item
-// ordering, limit truncation and first-in-page-order error reporting match the
-// serial loop.
-func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *url.URL, absolute bool, lastPage int, meta *PaginationMeta, handlePage pageHandler) error {
-	pageCount := lastPage - 1
+// fetchNumberedPagesParallel fetches pages startPage..lastPage with a bounded
+// worker pool and feeds the responses to handlePage in strict page order, so
+// item ordering, limit truncation and first-in-page-order error reporting match
+// the serial loop. Fetching runs at most parallelPageConcurrency pages ahead of
+// the page being consumed, which bounds the number of unread response bodies.
+// Every page is fetched through lastPage unless handlePage stops earlier: the
+// requested page size does not say how many items a response actually holds.
+func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *url.URL, absolute bool, startPage, lastPage int, meta *PaginationMeta, handlePage pageHandler) error {
+	pageCount := lastPage - startPage + 1
 	workers := clampConcurrency(parallelPageConcurrency)
 	if workers > pageCount {
 		workers = pageCount
@@ -254,12 +259,22 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 	}
 
 	jobs := make(chan int)
+	window := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
 		wg.Wait()
+		// Close bodies of responses that ordered consumption never reached.
+		for _, ch := range chans {
+			select {
+			case res := <-ch:
+				if res.resp != nil {
+					res.resp.Body.Close()
+				}
+			default:
+			}
+		}
 	}()
-	var countMu sync.Mutex
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -277,18 +292,24 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 				} else {
 					resp, err = client.Do(ctx, "GET", u.Path, u.Query(), nil)
 				}
-				if err == nil {
-					countMu.Lock()
-					meta.RequestCount++
-					countMu.Unlock()
+				select {
+				case chans[page-startPage] <- pageFetchResult{resp: resp, err: err}:
+				case <-ctx.Done():
+					if resp != nil {
+						resp.Body.Close()
+					}
 				}
-				chans[page-2] <- pageFetchResult{resp: resp, err: err}
 			}
 		}()
 	}
 	go func() {
 		defer close(jobs)
-		for page := 2; page <= lastPage; page++ {
+		for page := startPage; page <= lastPage; page++ {
+			select {
+			case <-ctx.Done():
+				return
+			case window <- struct{}{}:
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -297,10 +318,16 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 		}
 	}()
 	for i := 0; i < pageCount; i++ {
-		result := <-chans[i]
+		var result pageFetchResult
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case result = <-chans[i]:
+		}
 		if result.err != nil {
 			return fmt.Errorf("pagination request failed: %w", result.err)
 		}
+		meta.RequestCount++
 
 		resp := result.resp
 		if resp.StatusCode >= 400 {
@@ -316,6 +343,10 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 		totalItems, done, err := handlePage(resp)
 		resp.Body.Close()
 		meta.TotalItems = totalItems
+		select {
+		case <-window:
+		default:
+		}
 		if err != nil {
 			return err
 		}
