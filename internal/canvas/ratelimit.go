@@ -1,8 +1,7 @@
 package canvas
 
 import (
-	"math"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"time"
@@ -12,13 +11,13 @@ import (
 func CaptureRateMeta(resp *http.Response) *RateLimit {
 	meta := &RateLimit{}
 
-	if cost := resp.Header.Get("X-Request-Cost"); cost != "" {
+	if cost := headerValue(resp.Header, "X-Request-Cost"); cost != "" {
 		if v, err := strconv.ParseFloat(cost, 64); err == nil {
 			meta.RequestCost = v
 		}
 	}
 
-	if remaining := resp.Header.Get("X-Rate-Limit-Remaining"); remaining != "" {
+	if remaining := headerValue(resp.Header, "X-Rate-Limit-Remaining"); remaining != "" {
 		if v, err := strconv.ParseFloat(remaining, 64); err == nil {
 			meta.Remaining = v
 		}
@@ -36,7 +35,7 @@ func ShouldRetry(resp *http.Response, attempt, maxRetries int) (bool, time.Durat
 	}
 
 	var retryAfterDuration time.Duration
-	if ra := resp.Header.Get("Retry-After"); ra != "" {
+	if ra := headerValue(resp.Header, "Retry-After"); ra != "" {
 		if seconds, err := strconv.Atoi(ra); err == nil {
 			retryAfterDuration = time.Duration(seconds) * time.Second
 		}
@@ -50,7 +49,7 @@ func ShouldRetry(resp *http.Response, attempt, maxRetries int) (bool, time.Durat
 		return true, backoffDelay(attempt)
 
 	case resp.StatusCode == 403:
-		if remaining := resp.Header.Get("X-Rate-Limit-Remaining"); remaining == "0" {
+		if remaining := headerValue(resp.Header, "X-Rate-Limit-Remaining"); remaining == "0" {
 			if retryAfterDuration > 0 {
 				return true, retryAfterDuration
 			}
@@ -75,11 +74,19 @@ func backoffDelay(attempt int) time.Duration {
 	base := float64(time.Second)
 	maxDelay := float64(30 * time.Second)
 
-	delay := base * math.Pow(2, float64(attempt))
-	if delay > maxDelay {
-		delay = maxDelay
+	delay := maxDelay
+	if attempt < 5 {
+		delay = base * float64(int64(1)<<attempt)
 	}
 
 	jitter := rand.Float64() * delay * 0.25
 	return time.Duration(delay + jitter)
+}
+
+func headerValue(header http.Header, key string) string {
+	values := header[key]
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
 }
