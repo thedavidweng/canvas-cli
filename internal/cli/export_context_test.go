@@ -20,6 +20,30 @@ import (
 	"github.com/thedavidweng/canvas-cli/internal/testutil"
 )
 
+// mustUnmarshalMap decodes a raw item into a map for assertions.
+func mustUnmarshalMap(t *testing.T, raw json.RawMessage) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("item is not a JSON object: %v", err)
+	}
+	return m
+}
+
+// rawItems converts tree-shaped test fixtures into raw items.
+func rawItems(t *testing.T, items []any) []json.RawMessage {
+	t.Helper()
+	out := make([]json.RawMessage, len(items))
+	for i, item := range items {
+		b, err := json.Marshal(item)
+		if err != nil {
+			t.Fatalf("marshal fixture: %v", err)
+		}
+		out[i] = b
+	}
+	return out
+}
+
 // setupExportMock registers all endpoints needed for a full export-context run.
 func setupExportMock(mock *testutil.MockCanvas) {
 	// Course with term
@@ -476,10 +500,7 @@ func TestExportContext_SinceFilter(t *testing.T) {
 		t.Errorf("expected 1 module after --since filter, got %d", len(result.Modules))
 	}
 	if len(result.Modules) > 0 {
-		mod, ok := result.Modules[0].(map[string]any)
-		if !ok {
-			t.Fatal("module is not a map")
-		}
+		mod := mustUnmarshalMap(t, result.Modules[0])
 		if mod["name"] != "Week 2" {
 			t.Errorf("expected module 'Week 2', got %q", mod["name"])
 		}
@@ -505,17 +526,17 @@ func TestExportContext_SinceFilter(t *testing.T) {
 
 func TestFilterSince_EmptyItems(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-01-01T00:00:00Z")
-	result := filterSince([]any{}, since)
+	result := filterSince(nil, since)
 	if result != nil {
 		t.Errorf("expected nil for empty input, got %v", result)
 	}
 }
 
 func TestFilterSince_ZeroTime(t *testing.T) {
-	items := []any{
+	items := rawItems(t, []any{
 		map[string]any{"id": "1", "updated_at": "2026-01-01T00:00:00Z"},
 		map[string]any{"id": "2", "updated_at": "2025-01-01T00:00:00Z"},
-	}
+	})
 	result := filterSince(items, time.Time{})
 	if len(result) != 2 {
 		t.Errorf("expected all items kept with zero time, got %d", len(result))
@@ -524,10 +545,10 @@ func TestFilterSince_ZeroTime(t *testing.T) {
 
 func TestFilterSince_AllFiltered(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-12-01T00:00:00Z")
-	items := []any{
+	items := rawItems(t, []any{
 		map[string]any{"id": "1", "updated_at": "2026-01-01T00:00:00Z"},
 		map[string]any{"id": "2", "updated_at": "2026-02-01T00:00:00Z"},
-	}
+	})
 	result := filterSince(items, since)
 	if len(result) != 0 {
 		t.Errorf("expected all items filtered, got %d", len(result))
@@ -536,10 +557,10 @@ func TestFilterSince_AllFiltered(t *testing.T) {
 
 func TestFilterSince_NoneFiltered(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2025-01-01T00:00:00Z")
-	items := []any{
+	items := rawItems(t, []any{
 		map[string]any{"id": "1", "updated_at": "2026-06-01T00:00:00Z"},
 		map[string]any{"id": "2", "updated_at": "2026-07-01T00:00:00Z"},
-	}
+	})
 	result := filterSince(items, since)
 	if len(result) != 2 {
 		t.Errorf("expected no items filtered, got %d", len(result))
@@ -548,11 +569,11 @@ func TestFilterSince_NoneFiltered(t *testing.T) {
 
 func TestFilterSince_NonMapItems(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
-	items := []any{
+	items := rawItems(t, []any{
 		"string item",
 		42,
 		true,
-	}
+	})
 	result := filterSince(items, since)
 	if len(result) != 3 {
 		t.Errorf("expected all non-map items kept, got %d", len(result))
@@ -561,9 +582,9 @@ func TestFilterSince_NonMapItems(t *testing.T) {
 
 func TestFilterSince_MissingUpdatedAt(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
-	items := []any{
+	items := rawItems(t, []any{
 		map[string]any{"id": "1", "name": "no date field"},
-	}
+	})
 	result := filterSince(items, since)
 	if len(result) != 1 {
 		t.Errorf("expected item without updated_at to be kept, got %d", len(result))
@@ -572,11 +593,11 @@ func TestFilterSince_MissingUpdatedAt(t *testing.T) {
 
 func TestFilterSince_NonStringUpdatedAt(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
-	items := []any{
+	items := rawItems(t, []any{
 		map[string]any{"id": "1", "updated_at": 12345},
 		map[string]any{"id": "2", "updated_at": true},
 		map[string]any{"id": "3", "updated_at": nil},
-	}
+	})
 	result := filterSince(items, since)
 	if len(result) != 3 {
 		t.Errorf("expected items with non-string updated_at to be kept, got %d", len(result))
@@ -585,10 +606,10 @@ func TestFilterSince_NonStringUpdatedAt(t *testing.T) {
 
 func TestFilterSince_UnparseableDate(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
-	items := []any{
+	items := rawItems(t, []any{
 		map[string]any{"id": "1", "updated_at": "not-a-date"},
 		map[string]any{"id": "2", "updated_at": "2026/01/01"},
-	}
+	})
 	result := filterSince(items, since)
 	if len(result) != 2 {
 		t.Errorf("expected items with unparseable dates to be kept, got %d", len(result))
@@ -597,10 +618,10 @@ func TestFilterSince_UnparseableDate(t *testing.T) {
 
 func TestFilterSince_ExactBoundary(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
-	items := []any{
+	items := rawItems(t, []any{
 		map[string]any{"id": "1", "updated_at": "2026-06-01T00:00:00Z"}, // exactly equal
 		map[string]any{"id": "2", "updated_at": "2026-05-31T23:59:59Z"}, // 1 second before
-	}
+	})
 	result := filterSince(items, since)
 	if len(result) != 1 {
 		t.Errorf("expected 1 item at boundary, got %d", len(result))
@@ -1197,10 +1218,11 @@ func newModuleTestState() *exportState {
 	return &exportState{sem: make(chan struct{}, 4), modulesDone: make(chan struct{})}
 }
 
-func newPagesTestState(modules []any) *exportState {
+func newPagesTestState(t *testing.T, modules []any) *exportState {
+	t.Helper()
 	done := make(chan struct{})
 	close(done)
-	return &exportState{sem: make(chan struct{}, 4), modulesDone: done, modules: modules}
+	return &exportState{sem: make(chan struct{}, 4), modulesDone: done, modules: rawItems(t, modules)}
 }
 
 func TestFetchCourseSection_401(t *testing.T) {
@@ -1280,10 +1302,7 @@ func TestFetchModulesSection_FetchItemsSuccess(t *testing.T) {
 	if len(slot.items) != 1 {
 		t.Fatalf("expected 1 module, got %d", len(slot.items))
 	}
-	mod, ok := slot.items[0].(map[string]any)
-	if !ok {
-		t.Fatal("module is not a map")
-	}
+	mod := mustUnmarshalMap(t, slot.items[0])
 	items, ok := mod["items"].([]any)
 	if !ok {
 		t.Fatal("module items is not a slice")
@@ -1365,7 +1384,7 @@ func TestFetchPagesSection_PageWithoutURL(t *testing.T) {
 	})
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	state := newPagesTestState(nil)
+	state := newPagesTestState(t, nil)
 	slot := &sectionSlot{}
 
 	err := fetchPagesSection(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1404,7 +1423,7 @@ func TestFetchPagesFromModules_ExtractsPageURLs(t *testing.T) {
 		map[string]any{"type": "Page", "page_url": "syllabus", "title": "Syllabus"},
 		map[string]any{"type": "Page", "page_url": "schedule", "title": "Schedule"},
 	)
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1434,7 +1453,7 @@ func TestFetchPagesFromModules_SkipsNonPageItems(t *testing.T) {
 		map[string]any{"type": "Assignment", "title": "Essay 1"},
 		map[string]any{"type": "Quiz", "title": "Quiz 1"},
 	)
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1467,7 +1486,7 @@ func TestFetchPagesFromModules_DeduplicatesPageURLs(t *testing.T) {
 			map[string]any{"type": "Page", "page_url": "syllabus", "title": "Syllabus Again"},
 		}},
 	}
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1491,7 +1510,7 @@ func TestFetchPagesFromModules_FetchErrorIncludesStub(t *testing.T) {
 	modules := moduleWithPageItems(
 		map[string]any{"type": "Page", "page_url": "forbidden", "title": "Forbidden Page"},
 	)
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1511,7 +1530,7 @@ func TestFetchPagesFromModules_EmptyModules(t *testing.T) {
 	defer mock.Close()
 
 	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
-	state := newPagesTestState([]any{})
+	state := newPagesTestState(t, []any{})
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1534,7 +1553,7 @@ func TestFetchPagesFromModules_SkipsEmptyPageURL(t *testing.T) {
 	modules := moduleWithPageItems(
 		map[string]any{"type": "Page", "page_url": "", "title": "Empty URL Page"},
 	)
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1557,7 +1576,7 @@ func TestFetchPagesFromModules_InvalidModuleType(t *testing.T) {
 		map[string]any{"id": "10", "name": "Empty Module"},
 		map[string]any{"id": "11", "name": "Bad Items", "items": "not an array"},
 	}
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1584,7 +1603,7 @@ func TestFetchPagesFromModules_InvalidItemType(t *testing.T) {
 		42,
 		map[string]any{"type": "Page", "page_url": "valid-page", "title": "Valid Page"},
 	)
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	err := fetchPagesFromModules(context.Background(), client, "1", time.Time{}, state, slot)
@@ -1617,7 +1636,7 @@ func TestFetchPagesFromModules_SinceFilter(t *testing.T) {
 		map[string]any{"type": "Page", "page_url": "old-page", "title": "Old Page"},
 		map[string]any{"type": "Page", "page_url": "new-page", "title": "New Page"},
 	)
-	state := newPagesTestState(modules)
+	state := newPagesTestState(t, modules)
 	slot := &sectionSlot{}
 
 	since, _ := time.Parse(time.RFC3339, "2026-04-01T00:00:00Z")
@@ -1628,10 +1647,7 @@ func TestFetchPagesFromModules_SinceFilter(t *testing.T) {
 	if len(slot.items) != 1 {
 		t.Fatalf("expected 1 page after since filter, got %d", len(slot.items))
 	}
-	page, ok := slot.items[0].(map[string]any)
-	if !ok {
-		t.Fatal("page is not a map")
-	}
+	page := mustUnmarshalMap(t, slot.items[0])
 	if page["url"] != "new-page" {
 		t.Errorf("expected new-page, got %v", page["url"])
 	}
@@ -1727,20 +1743,73 @@ func TestNewCoursesExportContextCmd_ConcurrencyFlag(t *testing.T) {
 	}
 }
 
-func BenchmarkExportContext(b *testing.B) {
-	for _, concurrency := range []int{1, 4} {
-		b.Run(fmt.Sprintf("concurrency=%d", concurrency), func(b *testing.B) {
-			mock := testutil.NewMockCanvas()
-			defer mock.Close()
-			setupExportMock(mock)
-			client := canvas.NewClient(mock.URL(), "test-token", "dev", 0, 0)
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				if _, err := ExportContext(context.Background(), client, "1", ExportContextOpts{Concurrency: concurrency}); err != nil {
-					b.Fatalf("ExportContext failed: %v", err)
-				}
+// setupBenchmarkMock registers list endpoints holding ~5000 items across
+// sections (no modules/pages fanout) for BenchmarkExportContext.
+func setupBenchmarkMock(mock *testutil.MockCanvas, totalItems int) {
+	mock.On("GET", "/api/v1/courses/1", 200, map[string]any{
+		"id": "1", "name": "Bench Course", "course_code": "BC101",
+	})
+	type listEndpoint struct {
+		path  string
+		query string // informational only; mock matches on path
+	}
+	endpoints := []listEndpoint{
+		{"/api/v1/courses/1/tabs", ""},
+		{"/api/v1/courses/1/assignments", ""},
+		{"/api/v1/courses/1/assignment_groups", ""},
+		{"/api/v1/courses/1/files", ""},
+		{"/api/v1/courses/1/folders", ""},
+		{"/api/v1/announcements", ""},
+		{"/api/v1/courses/1/discussion_topics", ""},
+		{"/api/v1/courses/1/quizzes", ""},
+		{"/api/v1/courses/1/rubrics", ""},
+		{"/api/v1/courses/1/enrollments", ""},
+		{"/api/v1/courses/1/sections", ""},
+		{"/api/v1/courses/1/students/submissions", ""},
+	}
+	perSection := totalItems / len(endpoints)
+	for _, ep := range endpoints {
+		items := make([]map[string]any, perSection)
+		for i := range items {
+			items[i] = map[string]any{
+				"id":          i + 1,
+				"name":        fmt.Sprintf("Item %d", i),
+				"title":       fmt.Sprintf("Title %d", i),
+				"description": "A reasonably long description string to make each item non-trivial in size.",
+				"updated_at":  "2026-06-01T00:00:00Z",
+				"published":   true,
+				"position":    i,
 			}
-		})
+		}
+		// Pre-marshal fixtures so the benchmark measures the client pipeline,
+		// not the mock server's own encoding work.
+		body, err := json.Marshal(items)
+		if err != nil {
+			panic(err)
+		}
+		mock.On("GET", ep.path, 200, string(body))
+	}
+}
+
+func BenchmarkExportContext(b *testing.B) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	setupBenchmarkMock(mock, 5000)
+	client := canvas.NewClient(mock.URL(), "test-token", "dev", 0, 0)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		result, err := ExportContext(context.Background(), client, "1", ExportContextOpts{Concurrency: 4})
+		if err != nil {
+			b.Fatalf("ExportContext failed: %v", err)
+		}
+		out, err := json.Marshal(result)
+		if err != nil {
+			b.Fatalf("marshal failed: %v", err)
+		}
+		if len(out) == 0 {
+			b.Fatal("empty output")
+		}
 	}
 }
 
