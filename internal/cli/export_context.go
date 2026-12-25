@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,24 +46,92 @@ type ExportMeta struct {
 }
 
 type ExportResult struct {
-	Course           any        `json:"course,omitempty"`
-	Tabs             []any      `json:"tabs,omitempty"`
-	Modules          []any      `json:"modules,omitempty"`
-	Assignments      []any      `json:"assignments,omitempty"`
-	AssignmentGroups []any      `json:"assignment_groups,omitempty"`
-	Files            []any      `json:"files,omitempty"`
-	Folders          []any      `json:"folders,omitempty"`
-	Pages            []any      `json:"pages,omitempty"`
-	Announcements    []any      `json:"announcements,omitempty"`
-	Discussions      []any      `json:"discussions,omitempty"`
-	Quizzes          []any      `json:"quizzes,omitempty"`
-	Rubrics          []any      `json:"rubrics,omitempty"`
-	Enrollments      []any      `json:"enrollments,omitempty"`
-	Sections         []any      `json:"sections,omitempty"`
-	CalendarEvents   []any      `json:"calendar_events,omitempty"`
-	Submissions      []any      `json:"submissions,omitempty"`
-	Grades           []any      `json:"grades,omitempty"`
-	ExportMeta       ExportMeta `json:"_export_meta"`
+	Course           json.RawMessage   `json:"course,omitempty"`
+	Tabs             []json.RawMessage `json:"tabs,omitempty"`
+	Modules          []json.RawMessage `json:"modules,omitempty"`
+	Assignments      []json.RawMessage `json:"assignments,omitempty"`
+	AssignmentGroups []json.RawMessage `json:"assignment_groups,omitempty"`
+	Files            []json.RawMessage `json:"files,omitempty"`
+	Folders          []json.RawMessage `json:"folders,omitempty"`
+	Pages            []json.RawMessage `json:"pages,omitempty"`
+	Announcements    []json.RawMessage `json:"announcements,omitempty"`
+	Discussions      []json.RawMessage `json:"discussions,omitempty"`
+	Quizzes          []json.RawMessage `json:"quizzes,omitempty"`
+	Rubrics          []json.RawMessage `json:"rubrics,omitempty"`
+	Enrollments      []json.RawMessage `json:"enrollments,omitempty"`
+	Sections         []json.RawMessage `json:"sections,omitempty"`
+	CalendarEvents   []json.RawMessage `json:"calendar_events,omitempty"`
+	Submissions      []json.RawMessage `json:"submissions,omitempty"`
+	Grades           []json.RawMessage `json:"grades,omitempty"`
+	ExportMeta       ExportMeta        `json:"_export_meta"`
+}
+
+// MarshalJSON writes the result directly: section items are already compact
+// JSON bytes, so they are copied verbatim instead of being compacted again by
+// the encoding/json round trip. Output is byte-identical to the standard
+// encoding (same field order, same omitempty semantics, compact separators).
+func (r *ExportResult) MarshalJSON() ([]byte, error) {
+	buf := make([]byte, 0, 4096)
+	buf = append(buf, '{')
+	first := true
+
+	writeName := func(name string) {
+		if !first {
+			buf = append(buf, ',')
+		}
+		first = false
+		buf = append(buf, '"')
+		buf = append(buf, name...)
+		buf = append(buf, '"', ':')
+	}
+	writeSingle := func(name string, raw json.RawMessage) {
+		if len(raw) == 0 {
+			return
+		}
+		writeName(name)
+		buf = append(buf, raw...)
+	}
+	writeList := func(name string, items []json.RawMessage) {
+		if len(items) == 0 {
+			return
+		}
+		writeName(name)
+		buf = append(buf, '[')
+		for i, item := range items {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, item...)
+		}
+		buf = append(buf, ']')
+	}
+
+	writeSingle("course", r.Course)
+	writeList("tabs", r.Tabs)
+	writeList("modules", r.Modules)
+	writeList("assignments", r.Assignments)
+	writeList("assignment_groups", r.AssignmentGroups)
+	writeList("files", r.Files)
+	writeList("folders", r.Folders)
+	writeList("pages", r.Pages)
+	writeList("announcements", r.Announcements)
+	writeList("discussions", r.Discussions)
+	writeList("quizzes", r.Quizzes)
+	writeList("rubrics", r.Rubrics)
+	writeList("enrollments", r.Enrollments)
+	writeList("sections", r.Sections)
+	writeList("calendar_events", r.CalendarEvents)
+	writeList("submissions", r.Submissions)
+	writeList("grades", r.Grades)
+
+	metaBytes, err := json.Marshal(r.ExportMeta)
+	if err != nil {
+		return nil, err
+	}
+	writeName("_export_meta")
+	buf = append(buf, metaBytes...)
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 type authError struct {
@@ -82,28 +152,24 @@ func exportExitCode(result *ExportResult) int {
 	return 0
 }
 
-func filterSince(items []any, since time.Time) []any {
+// sinceProbe is the narrow typed shape unmarshaled per item only when
+// --since is active. Any decode problem keeps the item (lenient filtering).
+type sinceProbe struct {
+	UpdatedAt string `json:"updated_at"`
+}
+
+func filterSince(items []json.RawMessage, since time.Time) []json.RawMessage {
 	if since.IsZero() {
 		return items
 	}
-	var filtered []any
+	var filtered []json.RawMessage
 	for _, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
+		var probe sinceProbe
+		if err := json.Unmarshal(item, &probe); err != nil {
 			filtered = append(filtered, item)
 			continue
 		}
-		updatedAt, exists := m["updated_at"]
-		if !exists {
-			filtered = append(filtered, item)
-			continue
-		}
-		dateStr, ok := updatedAt.(string)
-		if !ok {
-			filtered = append(filtered, item)
-			continue
-		}
-		t, err := time.Parse(time.RFC3339, dateStr)
+		t, err := time.Parse(time.RFC3339, probe.UpdatedAt)
 		if err != nil {
 			filtered = append(filtered, item)
 			continue
@@ -133,8 +199,119 @@ func releaseSem(sem chan struct{}) {
 	}
 }
 
+var errNotJSONArray = fmt.Errorf("expected JSON array")
+
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// scanJSONValue returns the index one past the end of the JSON value starting
+// at data[start], without validating literals. String scanning uses
+// bytes.IndexByte (SIMD) with a backslash-parity check for escapes.
+func scanJSONValue(data []byte, start int) (int, error) {
+	i := start
+	depth := 0
+	for i < len(data) {
+		switch data[i] {
+		case '"':
+			i++
+			for {
+				idx := bytes.IndexByte(data[i:], '"')
+				if idx < 0 {
+					return 0, fmt.Errorf("unterminated string")
+				}
+				end := i + idx
+				backslashes := 0
+				for j := end - 1; j >= i && data[j] == '\\'; j-- {
+					backslashes++
+				}
+				i = end + 1
+				if backslashes%2 == 0 {
+					break
+				}
+			}
+		case '{', '[':
+			depth++
+			i++
+		case '}', ']':
+			if depth == 0 {
+				return i, nil
+			}
+			depth--
+			i++
+			if depth == 0 {
+				return i, nil
+			}
+		case ',', ' ', '\t', '\n', '\r':
+			if depth == 0 {
+				return i, nil
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	if depth > 0 {
+		return 0, fmt.Errorf("unexpected end of JSON value")
+	}
+	return i, nil
+}
+
+// splitRawJSONArray splits a JSON array body into its top-level elements as
+// subslices of data: no per-item copies and no tree decoding.
+func splitRawJSONArray(data []byte) ([]json.RawMessage, error) {
+	i := 0
+	for i < len(data) && isJSONSpace(data[i]) {
+		i++
+	}
+	if i >= len(data) || data[i] != '[' {
+		return nil, errNotJSONArray
+	}
+	i++
+	var items []json.RawMessage
+	for {
+		for i < len(data) && isJSONSpace(data[i]) {
+			i++
+		}
+		if i >= len(data) {
+			return nil, errNotJSONArray
+		}
+		if data[i] == ']' {
+			return items, nil
+		}
+		if len(items) > 0 {
+			if data[i] != ',' {
+				return nil, errNotJSONArray
+			}
+			i++
+			for i < len(data) && isJSONSpace(data[i]) {
+				i++
+			}
+			if i >= len(data) {
+				return nil, errNotJSONArray
+			}
+		}
+		start := i
+		end, err := scanJSONValue(data, start)
+		if err != nil {
+			return nil, err
+		}
+		if end == start {
+			return nil, errNotJSONArray
+		}
+		i = end
+		// trim trailing whitespace from the element slice
+		elemEnd := end
+		for elemEnd > start && isJSONSpace(data[elemEnd-1]) {
+			elemEnd--
+		}
+		items = append(items, json.RawMessage(data[start:elemEnd]))
+	}
+}
+
 // fetchListRaw fetches a paginated list endpoint; sem bounds in-flight requests when non-nil.
-func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, pageSize int, sem chan struct{}) (items []any, requestCount int, err error) {
+// Items stream through as json.RawMessage: no per-item tree decode or re-marshal.
+func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, pageSize int, sem chan struct{}) (items []json.RawMessage, requestCount int, err error) {
 	if query == nil {
 		query = url.Values{}
 	}
@@ -142,7 +319,7 @@ func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query
 		query.Set("per_page", fmt.Sprintf("%d", pageSize))
 	}
 
-	var allItems []any
+	var allItems []json.RawMessage
 	reqCount := 0
 	nextURL := ""
 
@@ -167,8 +344,7 @@ func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query
 		}
 		statusCode := resp.StatusCode
 		linkHeader := resp.Header.Get("Link")
-		var pageItems []any
-		decodeErr := json.NewDecoder(resp.Body).Decode(&pageItems)
+		body, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		releaseSem(sem)
 		reqCount++
@@ -176,6 +352,10 @@ func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query
 		if statusCode >= 400 {
 			return allItems, reqCount, classifyStatusCode(statusCode)
 		}
+		if readErr != nil {
+			return allItems, reqCount, fmt.Errorf("decode list response: %w", readErr)
+		}
+		pageItems, decodeErr := splitRawJSONArray(body)
 		if decodeErr != nil {
 			return allItems, reqCount, fmt.Errorf("decode list response: %w", decodeErr)
 		}
@@ -196,7 +376,7 @@ func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query
 	return allItems, reqCount, nil
 }
 
-func fetchSingleRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, sem chan struct{}) (item map[string]any, requestCount int, err error) {
+func fetchSingleRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, sem chan struct{}) (item json.RawMessage, requestCount int, err error) {
 	if err := acquireSem(ctx, sem); err != nil {
 		return nil, 0, err
 	}
@@ -244,7 +424,7 @@ type listSectionSpec struct {
 	path          func(courseID string) string
 	query         func(courseID string) url.Values
 	sinceFiltered bool
-	apply         func(r *ExportResult, items []any)
+	apply         func(r *ExportResult, items []json.RawMessage)
 }
 
 func coursePath(courseID, suffix string) string {
@@ -255,28 +435,28 @@ var listSectionSpecs = []listSectionSpec{
 	{
 		name: "tabs", sinceFiltered: true,
 		path:  func(id string) string { return coursePath(id, "/tabs") },
-		apply: func(r *ExportResult, items []any) { r.Tabs = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Tabs = items },
 	},
 	{
 		name: "assignments", sinceFiltered: true,
 		path:  func(id string) string { return coursePath(id, "/assignments") },
 		query: func(string) url.Values { return url.Values{"order_by": {"due_at"}} },
-		apply: func(r *ExportResult, items []any) { r.Assignments = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Assignments = items },
 	},
 	{
 		name:  "assignment_groups",
 		path:  func(id string) string { return coursePath(id, "/assignment_groups") },
-		apply: func(r *ExportResult, items []any) { r.AssignmentGroups = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.AssignmentGroups = items },
 	},
 	{
 		name: "files", sinceFiltered: true,
 		path:  func(id string) string { return coursePath(id, "/files") },
-		apply: func(r *ExportResult, items []any) { r.Files = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Files = items },
 	},
 	{
 		name:  "folders",
 		path:  func(id string) string { return coursePath(id, "/folders") },
-		apply: func(r *ExportResult, items []any) { r.Folders = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Folders = items },
 	},
 	{
 		name: "announcements", sinceFiltered: true,
@@ -284,33 +464,33 @@ var listSectionSpecs = []listSectionSpec{
 		query: func(id string) url.Values {
 			return url.Values{"context_codes[]": {fmt.Sprintf("course_%s", id)}}
 		},
-		apply: func(r *ExportResult, items []any) { r.Announcements = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Announcements = items },
 	},
 	{
 		name: "discussions", sinceFiltered: true,
 		path:  func(id string) string { return coursePath(id, "/discussion_topics") },
 		query: func(string) url.Values { return url.Values{"only_announcements": {"false"}} },
-		apply: func(r *ExportResult, items []any) { r.Discussions = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Discussions = items },
 	},
 	{
 		name: "quizzes", sinceFiltered: true,
 		path:  func(id string) string { return coursePath(id, "/quizzes") },
-		apply: func(r *ExportResult, items []any) { r.Quizzes = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Quizzes = items },
 	},
 	{
 		name:  "rubrics",
 		path:  func(id string) string { return coursePath(id, "/rubrics") },
-		apply: func(r *ExportResult, items []any) { r.Rubrics = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Rubrics = items },
 	},
 	{
 		name:  "enrollments",
 		path:  func(id string) string { return coursePath(id, "/enrollments") },
-		apply: func(r *ExportResult, items []any) { r.Enrollments = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Enrollments = items },
 	},
 	{
 		name:  "sections",
 		path:  func(id string) string { return coursePath(id, "/sections") },
-		apply: func(r *ExportResult, items []any) { r.Sections = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Sections = items },
 	},
 	{
 		name: "calendar_events", sinceFiltered: true,
@@ -318,13 +498,13 @@ var listSectionSpecs = []listSectionSpec{
 		query: func(id string) url.Values {
 			return url.Values{"context_codes[]": {fmt.Sprintf("course_%s", id)}}
 		},
-		apply: func(r *ExportResult, items []any) { r.CalendarEvents = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.CalendarEvents = items },
 	},
 	{
 		name: "submissions", sinceFiltered: true,
 		path:  func(id string) string { return coursePath(id, "/students/submissions") },
 		query: func(string) url.Values { return url.Values{"student_ids[]": {"all"}} },
-		apply: func(r *ExportResult, items []any) { r.Submissions = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Submissions = items },
 	},
 	{
 		name: "grades",
@@ -332,7 +512,7 @@ var listSectionSpecs = []listSectionSpec{
 		query: func(string) url.Values {
 			return url.Values{"user_id[]": {"self"}, "include[]": {"total_scores"}}
 		},
-		apply: func(r *ExportResult, items []any) { r.Grades = items },
+		apply: func(r *ExportResult, items []json.RawMessage) { r.Grades = items },
 	},
 }
 
@@ -345,7 +525,7 @@ func findSpec(name string) *listSectionSpec {
 	return nil
 }
 
-func fetchListSection(ctx context.Context, client *canvas.Client, spec *listSectionSpec, courseID string, since time.Time, sem chan struct{}) (items []any, reqCount int, err error) {
+func fetchListSection(ctx context.Context, client *canvas.Client, spec *listSectionSpec, courseID string, since time.Time, sem chan struct{}) (items []json.RawMessage, reqCount int, err error) {
 	var query url.Values
 	if spec.query != nil {
 		query = spec.query(courseID)
@@ -363,8 +543,8 @@ func fetchListSection(ctx context.Context, client *canvas.Client, spec *listSect
 // sectionSlot is an indexed result slot for one section, giving deterministic
 // output ordering regardless of completion order.
 type sectionSlot struct {
-	items  []any
-	single map[string]any
+	items  []json.RawMessage
+	single json.RawMessage
 	err    error
 }
 
@@ -372,7 +552,7 @@ type sectionSlot struct {
 type exportState struct {
 	sem         chan struct{}
 	modulesDone chan struct{}
-	modules     []any
+	modules     []json.RawMessage
 	reqCount    atomic.Int64
 }
 
@@ -553,6 +733,57 @@ func runSection(ctx context.Context, client *canvas.Client, courseID, section st
 	}
 }
 
+// moduleProbe is the narrow shape used to decide whether a module needs its
+// items fetched separately. Everything else in the module object passes
+// through as raw bytes.
+type moduleProbe struct {
+	ID         json.RawMessage `json:"id"`
+	Items      json.RawMessage `json:"items"`
+	ItemsCount float64         `json:"items_count"`
+}
+
+// moduleNeedsItems mirrors the legacy tree-based heuristic: fan out when the
+// module has no inline items array (or an empty/non-array one), a positive
+// items_count, and a numeric id.
+func moduleNeedsItems(probe moduleProbe) (moduleID int, ok bool) {
+	if probe.ItemsCount <= 0 {
+		return 0, false
+	}
+	if len(probe.ID) == 0 {
+		return 0, false
+	}
+	var idFloat float64
+	if err := json.Unmarshal(probe.ID, &idFloat); err != nil {
+		return 0, false
+	}
+	trimmed := bytes.TrimSpace(probe.Items)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		inner := bytes.TrimSpace(trimmed[1:])
+		if len(inner) > 0 && inner[0] != ']' {
+			return 0, false // non-empty inline items array
+		}
+		// Empty (possibly whitespace-padded) array: legacy fanned out.
+	}
+	// Missing, empty, or non-array items value: legacy treated all as absent.
+	return int(idFloat), true
+}
+
+// injectModuleItems merges fetched item bytes into the module object. This
+// fallback path is rare (only modules without inline items), so it decodes
+// the one module object into a tree and re-marshals; items themselves stay raw.
+func injectModuleItems(module json.RawMessage, items []json.RawMessage) json.RawMessage {
+	var m map[string]any
+	if err := json.Unmarshal(module, &m); err != nil {
+		return module
+	}
+	m["items"] = items
+	out, err := json.Marshal(m)
+	if err != nil {
+		return module
+	}
+	return out
+}
+
 // fetchModulesSection fetches modules, fanning out per-module item fetches
 // when Canvas omits inline items.
 func fetchModulesSection(ctx context.Context, client *canvas.Client, courseID string, since time.Time, state *exportState, slot *sectionSlot) error {
@@ -573,19 +804,12 @@ func fetchModulesSection(ctx context.Context, client *canvas.Client, courseID st
 	}
 	var pending []itemFetch
 	for i, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
+		var probe moduleProbe
+		if err := json.Unmarshal(item, &probe); err != nil {
 			continue
 		}
-		itemsList, hasItems := m["items"].([]any)
-		itemsCountFloat, hasCount := m["items_count"].(float64)
-		itemsCount := 0
-		if hasCount {
-			itemsCount = int(itemsCountFloat)
-		}
-		moduleIDFloat, ok := m["id"].(float64)
-		if (!hasItems || len(itemsList) == 0) && itemsCount > 0 && ok {
-			pending = append(pending, itemFetch{index: i, moduleID: int(moduleIDFloat)})
+		if moduleID, ok := moduleNeedsItems(probe); ok {
+			pending = append(pending, itemFetch{index: i, moduleID: moduleID})
 		}
 	}
 
@@ -599,11 +823,7 @@ func fetchModulesSection(ctx context.Context, client *canvas.Client, courseID st
 			if modErr != nil {
 				return
 			}
-			m, ok := items[pf.index].(map[string]any)
-			if !ok {
-				return
-			}
-			m["items"] = modItems
+			items[pf.index] = injectModuleItems(items[pf.index], modItems)
 		}(pf)
 	}
 	wg.Wait()
@@ -612,6 +832,11 @@ func fetchModulesSection(ctx context.Context, client *canvas.Client, courseID st
 	slot.items = filtered
 	state.modules = filtered
 	return nil
+}
+
+// urlProbe is the narrow shape used to find a page stub's URL slug.
+type urlProbe struct {
+	URL string `json:"url"`
 }
 
 // fetchPagesSection fetches the page list then each page body concurrently;
@@ -630,21 +855,16 @@ func fetchPagesSection(ctx context.Context, client *canvas.Client, courseID stri
 		return classifyError(err)
 	}
 
-	fullPages := make([]any, len(pages))
+	fullPages := make([]json.RawMessage, len(pages))
 	var wg sync.WaitGroup
 	for i, p := range pages {
-		m, ok := p.(map[string]any)
-		if !ok {
-			fullPages[i] = p
-			continue
-		}
-		pageURL, _ := m["url"].(string)
-		if pageURL == "" {
+		var probe urlProbe
+		if err := json.Unmarshal(p, &probe); err != nil || probe.URL == "" {
 			fullPages[i] = p
 			continue
 		}
 		wg.Add(1)
-		go func(i int, stub any, pageURL string) {
+		go func(i int, stub json.RawMessage, pageURL string) {
 			defer wg.Done()
 			page, rc, err := fetchSingleRaw(ctx, client, fmt.Sprintf("/api/v1/courses/%s/pages/%s", courseID, pageURL), nil, state.sem)
 			state.reqCount.Add(int64(rc))
@@ -653,7 +873,7 @@ func fetchPagesSection(ctx context.Context, client *canvas.Client, courseID stri
 				return
 			}
 			fullPages[i] = page
-		}(i, p, pageURL)
+		}(i, p, probe.URL)
 	}
 	wg.Wait()
 
@@ -661,42 +881,48 @@ func fetchPagesSection(ctx context.Context, client *canvas.Client, courseID stri
 	return nil
 }
 
+// moduleItemsProbe / moduleItemProbe are the narrow shapes used to extract
+// page references from module items in the pages-list fallback path.
+type moduleItemsProbe struct {
+	Items []json.RawMessage `json:"items"`
+}
+
+type moduleItemProbe struct {
+	Type    string `json:"type"`
+	PageURL string `json:"page_url"`
+}
+
 // fetchPagesFromModules extracts page URLs from module items and fetches each page individually.
 func fetchPagesFromModules(ctx context.Context, client *canvas.Client, courseID string, since time.Time, state *exportState, slot *sectionSlot) error {
 	seen := make(map[string]bool)
 	type pageRef struct {
 		url  string
-		stub any
+		stub json.RawMessage
 	}
 	var refs []pageRef
 
 	for _, mod := range state.modules {
-		m, ok := mod.(map[string]any)
-		if !ok {
+		var modProbe moduleItemsProbe
+		if err := json.Unmarshal(mod, &modProbe); err != nil {
 			continue
 		}
-		items, ok := m["items"].([]any)
-		if !ok {
-			continue
-		}
-		for _, item := range items {
-			it, ok := item.(map[string]any)
-			if !ok {
+		for _, item := range modProbe.Items {
+			var it moduleItemProbe
+			if err := json.Unmarshal(item, &it); err != nil {
 				continue
 			}
-			if it["type"] != "Page" {
+			if it.Type != "Page" {
 				continue
 			}
-			pageURL, _ := it["page_url"].(string)
-			if pageURL == "" || seen[pageURL] {
+			if it.PageURL == "" || seen[it.PageURL] {
 				continue
 			}
-			seen[pageURL] = true
-			refs = append(refs, pageRef{url: pageURL, stub: it})
+			seen[it.PageURL] = true
+			refs = append(refs, pageRef{url: it.PageURL, stub: item})
 		}
 	}
 
-	fullPages := make([]any, len(refs))
+	fullPages := make([]json.RawMessage, len(refs))
 	var wg sync.WaitGroup
 	for i, ref := range refs {
 		wg.Add(1)
