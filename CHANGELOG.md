@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.0](https://github.com/thedavidweng/canvas-cli/compare/v0.5.5...v0.6.0) (2026-12-25)
+
+
+### Features
+
+* **canvas:** parallel pagination engine for numbered pagination ([97f6c57](https://github.com/thedavidweng/canvas-cli/commit/97f6c575c9fd272d600d27e64424aa0629ce7635))
+
 ## [0.5.5](https://github.com/thedavidweng/canvas-cli/compare/v0.5.4...v0.5.5) (2026-12-13)
 
 
