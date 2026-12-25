@@ -757,8 +757,12 @@ func moduleNeedsItems(probe moduleProbe) (moduleID int, ok bool) {
 		return 0, false
 	}
 	trimmed := bytes.TrimSpace(probe.Items)
-	if len(trimmed) > 2 && trimmed[0] == '[' {
-		return 0, false // non-empty inline items array
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		inner := bytes.TrimSpace(trimmed[1:])
+		if len(inner) > 0 && inner[0] != ']' {
+			return 0, false // non-empty inline items array
+		}
+		// Empty (possibly whitespace-padded) array: legacy fanned out.
 	}
 	// Missing, empty, or non-array items value: legacy treated all as absent.
 	return int(idFloat), true

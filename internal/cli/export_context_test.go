@@ -1333,6 +1333,29 @@ func TestFetchModulesSection_StringIDSkipsItemFetch(t *testing.T) {
 	}
 }
 
+func TestFetchModulesSection_WhitespaceEmptyItemsArray(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+
+	// A whitespace-padded empty items array is still empty: fan out for items.
+	mock.On("GET", "/api/v1/courses/1/modules", 200, `[{"id":10,"name":"Week 1","items_count":3,"items":[ ]}]`)
+	mock.On("GET", "/api/v1/courses/1/modules/10/items", 200, []map[string]any{
+		{"id": "100", "title": "Item 1"},
+	})
+
+	client := canvas.NewClient(mock.URL(), "tok", "dev", 0, 0)
+	state := newModuleTestState()
+	slot := &sectionSlot{}
+
+	err := fetchModulesSection(context.Background(), client, "1", time.Time{}, state, slot)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.reqCount.Load() != 2 {
+		t.Errorf("expected 2 requests (empty items array fans out), got %d", state.reqCount.Load())
+	}
+}
+
 func TestFetchModulesSection_ZeroItemsCount(t *testing.T) {
 	mock := testutil.NewMockCanvas()
 	defer mock.Close()
