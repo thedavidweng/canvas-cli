@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/spf13/cobra"
+
 	"github.com/thedavidweng/canvas-cli/internal/canvas"
 	"github.com/thedavidweng/canvas-cli/internal/config"
 	"github.com/thedavidweng/canvas-cli/internal/output"
@@ -88,4 +90,71 @@ func Run(ctx context.Context, cfg *config.ResolvedConfig, w io.Writer, jsonMode 
 		return humanFn(w, data)
 	}
 	return nil
+}
+
+type mutationCommandSpec struct {
+	use          string
+	short        string
+	args         cobra.PositionalArgs
+	flags        []cliFlagSpec
+	required     []string
+	json         bool
+	dryRunUsage  string
+	confirmUsage string
+	prepare      func(*cobra.Command, []string) (*MutationSpec, any, error)
+	do           func(context.Context, *canvas.Client, *cobra.Command, []string, any) (any, int, error)
+	human        func(io.Writer, any, *cobra.Command, []string) error
+}
+
+func newMutationCommand(spec *mutationCommandSpec) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   spec.use,
+		Short: spec.short,
+		Args:  spec.args,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg := GetConfig(cmd.Context())
+			if cfg == nil {
+				return fmt.Errorf("no config loaded")
+			}
+			for _, name := range spec.required {
+				v, _ := cmd.Flags().GetString(name)
+				if v == "" {
+					return fmt.Errorf("--%s is required", name)
+				}
+			}
+
+			mut, state, err := spec.prepare(cmd, args)
+			if err != nil {
+				return err
+			}
+			mut.DryRun, _ = cmd.Flags().GetBool("dry-run")
+			mut.Confirm, _ = cmd.Flags().GetBool("confirm")
+			jsonMode := false
+			if spec.json {
+				jsonMode, _ = cmd.Flags().GetBool("json")
+			}
+
+			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), jsonMode, mut,
+				func(ctx context.Context, client *canvas.Client) (any, int, error) {
+					return spec.do(ctx, client, cmd, args, state)
+				},
+				func(w io.Writer, data any) error {
+					return spec.human(w, data, cmd, args)
+				},
+			)
+		},
+	}
+	for _, flag := range spec.flags {
+		if flag.kind == boolCLIFlag {
+			cmd.Flags().Bool(flag.name, false, flag.usage)
+		} else {
+			cmd.Flags().String(flag.name, "", flag.usage)
+		}
+	}
+	cmd.Flags().Bool("dry-run", false, spec.dryRunUsage)
+	cmd.Flags().Bool("confirm", false, spec.confirmUsage)
+	if spec.json {
+		cmd.Flags().Bool("json", false, "output JSON envelope")
+	}
+	return cmd
 }

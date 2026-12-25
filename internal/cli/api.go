@@ -202,101 +202,46 @@ func extractResponseHeaders(resp *http.Response) []string {
 
 // newApiPostCmd returns `api post PATH`.
 func newApiPostCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "post PATH",
-		Short: "Execute a POST request to the Canvas API",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
-			path := args[0]
-			data, _ := cmd.Flags().GetString("data")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-
-			if data == "" {
-				return fmt.Errorf("--data is required")
-			}
-
-			payload, err := resolveData(data)
-			if err != nil {
-				return fmt.Errorf("failed to read data: %w", err)
-			}
-
-			spec := MutationSpec{
-				Command:        "api.post",
-				Level:          safety.HighRiskWrite,
-				Method:         "POST",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				PayloadSummary: string(payload),
-				AuditBody:      string(payload),
-			}
-
-			return rawApiMutation(cmd.Context(), cfg, cmd.OutOrStdout(), jsonMode, &spec, bytes.NewReader(payload))
-		},
-	}
-
-	cmd.Flags().String("data", "", "JSON body (use @filename to read from file)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	cmd.Flags().Bool("dry-run", false, "show what would be sent without sending")
-	cmd.Flags().Bool("confirm", false, "confirm the operation")
-
-	return cmd
+	return newAPIWriteCmd("post", "POST")
 }
 
 // newApiPutCmd returns `api put PATH`.
 func newApiPutCmd() *cobra.Command {
+	return newAPIWriteCmd("put", "PUT")
+}
+
+func newAPIWriteCmd(use, method string) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "put PATH",
-		Short: "Execute a PUT request to the Canvas API",
+		Use:   use + " PATH",
+		Short: "Execute a " + method + " request to the Canvas API",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := GetConfig(cmd.Context())
 			if cfg == nil {
 				return fmt.Errorf("no config loaded")
 			}
-
-			path := args[0]
 			data, _ := cmd.Flags().GetString("data")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-
 			if data == "" {
 				return fmt.Errorf("--data is required")
 			}
-
 			payload, err := resolveData(data)
 			if err != nil {
 				return fmt.Errorf("failed to read data: %w", err)
 			}
-
+			jsonMode, _ := cmd.Flags().GetBool("json")
+			dryRun, _ := cmd.Flags().GetBool("dry-run")
+			confirm, _ := cmd.Flags().GetBool("confirm")
 			spec := MutationSpec{
-				Command:        "api.put",
-				Level:          safety.HighRiskWrite,
-				Method:         "PUT",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				PayloadSummary: string(payload),
-				AuditBody:      string(payload),
+				Command: "api." + use, Level: safety.HighRiskWrite, Method: method, Path: args[0],
+				DryRun: dryRun, Confirm: confirm, PayloadSummary: string(payload), AuditBody: string(payload),
 			}
-
 			return rawApiMutation(cmd.Context(), cfg, cmd.OutOrStdout(), jsonMode, &spec, bytes.NewReader(payload))
 		},
 	}
-
 	cmd.Flags().String("data", "", "JSON body (use @filename to read from file)")
 	cmd.Flags().Bool("json", false, "output JSON envelope")
 	cmd.Flags().Bool("dry-run", false, "show what would be sent without sending")
 	cmd.Flags().Bool("confirm", false, "confirm the operation")
-
 	return cmd
 }
 

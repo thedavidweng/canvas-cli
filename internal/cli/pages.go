@@ -28,143 +28,66 @@ func NewPagesCmd() *cobra.Command {
 }
 
 func newPagesListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List wiki pages for a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(cmd.Context())
-
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			pages, _, err := canvas.ListPages(cmd.Context(), client, courseID, nil)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "pages.list", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, pages, "pages.list", jsonMode, func(w io.Writer) error {
-				for _, p := range pages {
-					fmt.Fprintf(w, "%s\t%s\n", p.URL, p.Title)
-				}
-				return nil
-			})
+	return newListCommand(listCommandSpec[canvas.Page]{
+		use: "list", short: "List wiki pages for a course", name: "pages.list",
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: paginatedCourseList(canvas.ListPages),
+		columns: []listColumnSpec[canvas.Page]{
+			column(func(p canvas.Page) string { return p.URL }), column(func(p canvas.Page) string { return p.Title }),
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newPagesGetCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "get PAGE_URL",
-		Short: "Get a single wiki page with body",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
+	return newGetCommand(getCommandSpec[canvas.Page]{
+		use: "get PAGE_URL", short: "Get a single wiki page with body", name: "pages.get", args: cobra.ExactArgs(1),
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: courseGet(canvas.GetPage),
+		render: func(w io.Writer, page canvas.Page) error {
+			fmt.Fprintf(w, "URL:   %s\nTitle: %s\n", page.URL, page.Title)
+			if page.Body != "" {
+				fmt.Fprintf(w, "Body:\n%s\n", page.Body)
 			}
-			cfg := GetConfig(cmd.Context())
-
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			pageURL := args[0]
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			page, err := canvas.GetPage(cmd.Context(), client, courseID, pageURL)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "pages.get", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, page, "pages.get", jsonMode, func(w io.Writer) error {
-				fmt.Fprintf(w, "URL:   %s\n", page.URL)
-				fmt.Fprintf(w, "Title: %s\n", page.Title)
-				if page.Body != "" {
-					fmt.Fprintf(w, "Body:\n%s\n", page.Body)
-				}
-				return nil
-			})
+			return nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newPagesUpdateCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "update PAGE_URL",
-		Short: "Update a wiki page",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
+	return newMutationCommand(&mutationCommandSpec{
+		use: "update PAGE_URL", short: "Update a wiki page", args: cobra.ExactArgs(1), dryRunUsage: "preview mutation without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("body-file", "path to file with page body (required)", ""),
+		},
+		required: []string{"course", "body-file"},
+		prepare: func(cmd *cobra.Command, args []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
 			bodyFile, _ := cmd.Flags().GetString("body-file")
-			if bodyFile == "" {
-				return fmt.Errorf("--body-file is required")
-			}
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-
-			pageURL := args[0]
-
 			body, err := os.ReadFile(bodyFile)
 			if err != nil {
-				return fmt.Errorf("read body file: %w", err)
+				return nil, nil, fmt.Errorf("read body file: %w", err)
 			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/pages/%s", courseID, pageURL)
-
-			spec := MutationSpec{
-				Command:        "pages.update",
-				Level:          safety.LowRiskWrite,
-				Method:         "PUT",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, pageURL},
-				PayloadSummary: fmt.Sprintf("body=%s", truncateString(string(body), 120)),
-				AuditBody:      string(body),
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), false, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					updates := map[string]any{"body": string(body)}
-					_, err := canvas.UpdatePage(ctx, client, courseID, pageURL, updates)
-					if err != nil {
-						return nil, 0, err
-					}
-					return nil, 200, nil
-				},
-				func(w io.Writer, _ any) error {
-					fmt.Fprintf(w, "Page %s updated\n", pageURL)
-					return nil
-				},
-			)
+			return &MutationSpec{
+				Command: "pages.update", Level: safety.LowRiskWrite, Method: "PUT",
+				Path: fmt.Sprintf("/api/v1/courses/%s/pages/%s", courseID, args[0]), ResourceIDs: []string{courseID, args[0]},
+				PayloadSummary: fmt.Sprintf("body=%s", truncateString(string(body), 120)), AuditBody: string(body),
+			}, string(body), nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("body-file", "", "path to file with page body (required)")
-	cmd.Flags().Bool("dry-run", false, "preview mutation without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	return cmd
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, args []string, state any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			body, ok := state.(string)
+			if !ok {
+				return nil, 0, fmt.Errorf("invalid page body state")
+			}
+			_, err := canvas.UpdatePage(ctx, client, courseID, args[0], map[string]any{"body": body})
+			if err != nil {
+				return nil, 0, err
+			}
+			return nil, 200, nil
+		},
+		human: func(w io.Writer, _ any, _ *cobra.Command, args []string) error {
+			fmt.Fprintf(w, "Page %s updated\n", args[0])
+			return nil
+		},
+	})
 }

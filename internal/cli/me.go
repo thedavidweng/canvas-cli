@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 
 	"github.com/spf13/cobra"
 
@@ -82,108 +84,58 @@ func newMeGetCmd() *cobra.Command {
 
 // newMeActivityCmd returns `me activity`.
 func newMeActivityCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "activity",
-		Short: "Show recent activity stream",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			client, err := getClientFromContext(ctx)
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(ctx)
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			items, err := canvas.GetActivityStream(ctx, client)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "me.activity", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, items, "me.activity", jsonMode, func(w io.Writer) error {
-				for _, item := range items {
-					fmt.Fprintf(w, "[%s] %s\n", item.Type, item.Title)
-					if item.Message != "" {
-						fmt.Fprintf(w, "  %s\n", item.Message)
-					}
-					fmt.Fprintf(w, "  Created: %s\n", item.CreatedAt)
-				}
-				return nil
-			})
+	return newListCommand(listCommandSpec[canvas.ActivityItem]{
+		use: "activity", short: "Show recent activity stream", name: "me.activity",
+		fetch: func(ctx context.Context, client *canvas.Client, _ *cobra.Command, _ []string, _ url.Values) ([]canvas.ActivityItem, error) {
+			return canvas.GetActivityStream(ctx, client)
 		},
-	}
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		render: func(w io.Writer, items []canvas.ActivityItem) error {
+			for _, item := range items {
+				fmt.Fprintf(w, "[%s] %s\n", item.Type, item.Title)
+				if item.Message != "" {
+					fmt.Fprintf(w, "  %s\n", item.Message)
+				}
+				fmt.Fprintf(w, "  Created: %s\n", item.CreatedAt)
+			}
+			return nil
+		},
+	})
 }
 
-// newMeTodoCmd returns `me todo`.
 func newMeTodoCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "todo",
-		Short: "Show todo items",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			client, err := getClientFromContext(ctx)
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(ctx)
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			items, err := canvas.GetTodoItems(ctx, client)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "me.todo", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, items, "me.todo", jsonMode, func(w io.Writer) error {
-				for _, item := range items {
-					dueStr := "no due date"
-					if item.DueDate != nil {
-						dueStr = *item.DueDate
-					}
-					fmt.Fprintf(w, "[%s] %s (due: %s)\n", item.Type, item.Title, dueStr)
-				}
-				return nil
-			})
+	return newListCommand(listCommandSpec[canvas.TodoItem]{
+		use: "todo", short: "Show todo items", name: "me.todo",
+		fetch: func(ctx context.Context, client *canvas.Client, _ *cobra.Command, _ []string, _ url.Values) ([]canvas.TodoItem, error) {
+			return canvas.GetTodoItems(ctx, client)
 		},
-	}
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		render: func(w io.Writer, items []canvas.TodoItem) error {
+			for _, item := range items {
+				dueStr := "no due date"
+				if item.DueDate != nil {
+					dueStr = *item.DueDate
+				}
+				fmt.Fprintf(w, "[%s] %s (due: %s)\n", item.Type, item.Title, dueStr)
+			}
+			return nil
+		},
+	})
 }
 
-// newMeUpcomingCmd returns `me upcoming`.
 func newMeUpcomingCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "upcoming",
-		Short: "Show upcoming events",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			client, err := getClientFromContext(ctx)
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(ctx)
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			items, err := canvas.GetUpcomingEvents(ctx, client)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "me.upcoming", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, items, "me.upcoming", jsonMode, func(w io.Writer) error {
-				for _, item := range items {
-					fmt.Fprintf(w, "[%s] %s\n", item.Type, item.Title)
-					fmt.Fprintf(w, "  Start: %s\n", item.StartAt)
-					if item.EndAt != "" {
-						fmt.Fprintf(w, "  End:   %s\n", item.EndAt)
-					}
-				}
-				return nil
-			})
+	return newListCommand(listCommandSpec[canvas.UpcomingEvent]{
+		use: "upcoming", short: "Show upcoming events", name: "me.upcoming",
+		fetch: func(ctx context.Context, client *canvas.Client, _ *cobra.Command, _ []string, _ url.Values) ([]canvas.UpcomingEvent, error) {
+			return canvas.GetUpcomingEvents(ctx, client)
 		},
-	}
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		render: func(w io.Writer, items []canvas.UpcomingEvent) error {
+			for _, item := range items {
+				fmt.Fprintf(w, "[%s] %s\n", item.Type, item.Title)
+				fmt.Fprintf(w, "  Start: %s\n", item.StartAt)
+				if item.EndAt != "" {
+					fmt.Fprintf(w, "  End:   %s\n", item.EndAt)
+				}
+			}
+			return nil
+		},
+	})
 }

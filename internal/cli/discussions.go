@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -31,257 +32,119 @@ func NewDiscussionsCmd() *cobra.Command {
 }
 
 func newDiscussionsListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List discussion topics for a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			client, err := getClientFromContext(ctx)
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(ctx)
-
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			discussions, _, err := canvas.ListDiscussions(ctx, client, courseID, nil)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "discussions.list", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, discussions, "discussions.list", jsonMode, func(w io.Writer) error {
-				for _, d := range discussions {
-					fmt.Fprintf(w, "%s\t%s\n", d.ID, d.Title)
-				}
-				return nil
-			})
+	return newListCommand(listCommandSpec[canvas.DiscussionTopic]{
+		use: "list", short: "List discussion topics for a course", name: "discussions.list",
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: paginatedCourseList(canvas.ListDiscussions),
+		columns: []listColumnSpec[canvas.DiscussionTopic]{
+			column(func(d canvas.DiscussionTopic) string { return d.ID }), column(func(d canvas.DiscussionTopic) string { return d.Title }),
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newDiscussionsGetCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "get DISCUSSION_ID",
-		Short: "Get a single discussion topic",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			client, err := getClientFromContext(ctx)
-			if err != nil {
-				return err
+	return newGetCommand(getCommandSpec[canvas.DiscussionTopic]{
+		use: "get DISCUSSION_ID", short: "Get a single discussion topic", name: "discussions.get", args: cobra.ExactArgs(1),
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: courseGet(canvas.GetDiscussion),
+		render: func(w io.Writer, topic canvas.DiscussionTopic) error {
+			fmt.Fprintf(w, "ID:    %s\nTitle: %s\n", topic.ID, topic.Title)
+			if topic.Message != "" {
+				fmt.Fprintf(w, "Message: %s\n", topic.Message)
 			}
-			cfg := GetConfig(ctx)
-
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			discussionID := args[0]
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			topic, err := canvas.GetDiscussion(ctx, client, courseID, discussionID)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "discussions.get", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, topic, "discussions.get", jsonMode, func(w io.Writer) error {
-				fmt.Fprintf(w, "ID:    %s\n", topic.ID)
-				fmt.Fprintf(w, "Title: %s\n", topic.Title)
-				if topic.Message != "" {
-					fmt.Fprintf(w, "Message: %s\n", topic.Message)
-				}
-				return nil
-			})
+			return nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newDiscussionsEntriesCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "entries DISCUSSION_ID",
-		Short: "List entries (replies) for a discussion topic",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx := cmd.Context()
-			client, err := getClientFromContext(ctx)
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(ctx)
-
+	return newListCommand(listCommandSpec[canvas.DiscussionEntry]{
+		use: "entries DISCUSSION_ID", short: "List entries (replies) for a discussion topic", name: "discussions.entries", args: cobra.ExactArgs(1),
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, args []string, query url.Values) ([]canvas.DiscussionEntry, error) {
 			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			discussionID := args[0]
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			entries, _, err := canvas.ListDiscussionEntries(ctx, client, courseID, discussionID, nil)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "discussions.entries", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, entries, "discussions.entries", jsonMode, func(w io.Writer) error {
-				for _, e := range entries {
-					name := e.UserName
-					if name == "" {
-						name = e.UserID
-					}
-					fmt.Fprintf(w, "%s\t%s\t%s\n", e.ID, name, e.Message)
-				}
-				return nil
-			})
+			items, _, err := canvas.ListDiscussionEntries(ctx, client, courseID, args[0], query)
+			return items, err
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		columns: []listColumnSpec[canvas.DiscussionEntry]{
+			column(func(e canvas.DiscussionEntry) string { return e.ID }),
+			column(func(e canvas.DiscussionEntry) string {
+				if e.UserName != "" {
+					return e.UserName
+				}
+				return e.UserID
+			}),
+			column(func(e canvas.DiscussionEntry) string { return e.Message }),
+		},
+	})
 }
 
 func newDiscussionsReplyCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "reply",
-		Short: "Reply to a discussion topic",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
-			courseID, _ := cmd.Flags().GetString("course")
-			did, _ := cmd.Flags().GetString("did")
-			message, _ := cmd.Flags().GetString("message")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			if did == "" {
-				return fmt.Errorf("--did is required")
-			}
-			if message == "" {
-				return fmt.Errorf("--message is required")
-			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries", courseID, did)
-
-			spec := MutationSpec{
-				Command:        "discussions.reply",
-				Level:          safety.LowRiskWrite,
-				Method:         "POST",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, did},
-				PayloadSummary: fmt.Sprintf(`{"message":%q}`, message),
-				AuditBody:      message,
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), false, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					entry, err := canvas.ReplyToDiscussion(ctx, client, courseID, did, message)
-					if err != nil {
-						return nil, 0, err
-					}
-					return &entry, 200, nil
-				},
-				func(w io.Writer, data any) error {
-					entry, _ := data.(*canvas.DiscussionEntry)
-					fmt.Fprintf(w, "Reply posted (entry %s)\n", entry.ID)
-					return nil
-				},
-			)
-		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("did", "", "discussion topic ID (required)")
-	cmd.Flags().String("message", "", "reply message body (required)")
-	cmd.Flags().Bool("dry-run", false, "preview without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	return cmd
+	return newDiscussionReplyCommand(false)
 }
 
 func newDiscussionsReplyEntryCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "reply-entry",
-		Short: "Reply to a discussion entry",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
+	return newDiscussionReplyCommand(true)
+}
 
+func newDiscussionReplyCommand(toEntry bool) *cobra.Command {
+	use, short := "reply", "Reply to a discussion topic"
+	flags := []cliFlagSpec{
+		stringFlag("course", "course ID (required)", ""), stringFlag("did", "discussion topic ID (required)", ""),
+	}
+	required := []string{"course", "did"}
+	if toEntry {
+		use, short = "reply-entry", "Reply to a discussion entry"
+		flags = append(flags, stringFlag("entry", "entry ID to reply to (required)", ""))
+		required = append(required, "entry")
+	}
+	flags = append(flags, stringFlag("message", "reply message body (required)", ""))
+	required = append(required, "message")
+
+	return newMutationCommand(&mutationCommandSpec{
+		use: use, short: short, dryRunUsage: "preview without sending", confirmUsage: "confirm write operation",
+		flags: flags, required: required,
+		prepare: func(cmd *cobra.Command, _ []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
 			did, _ := cmd.Flags().GetString("did")
-			entryID, _ := cmd.Flags().GetString("entry")
 			message, _ := cmd.Flags().GetString("message")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
+			ids := []string{courseID, did}
+			path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries", courseID, did)
+			command := "discussions.reply"
+			if toEntry {
+				entryID, _ := cmd.Flags().GetString("entry")
+				ids = append(ids, entryID)
+				path = fmt.Sprintf("%s/%s/replies", path, entryID)
+				command = "discussions.reply-entry"
 			}
-			if did == "" {
-				return fmt.Errorf("--did is required")
-			}
-			if entryID == "" {
-				return fmt.Errorf("--entry is required")
-			}
-			if message == "" {
-				return fmt.Errorf("--message is required")
-			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries/%s/replies", courseID, did, entryID)
-
-			spec := MutationSpec{
-				Command:        "discussions.reply-entry",
-				Level:          safety.LowRiskWrite,
-				Method:         "POST",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, did, entryID},
-				PayloadSummary: fmt.Sprintf(`{"message":%q}`, message),
-				AuditBody:      message,
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), false, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					entry, err := canvas.ReplyToEntry(ctx, client, courseID, did, entryID, message)
-					if err != nil {
-						return nil, 0, err
-					}
-					return &entry, 200, nil
-				},
-				func(w io.Writer, data any) error {
-					entry, _ := data.(*canvas.DiscussionEntry)
-					fmt.Fprintf(w, "Reply posted (entry %s)\n", entry.ID)
-					return nil
-				},
-			)
+			return &MutationSpec{
+				Command: command, Level: safety.LowRiskWrite, Method: "POST", Path: path, ResourceIDs: ids,
+				PayloadSummary: fmt.Sprintf(`{"message":%q}`, message), AuditBody: message,
+			}, nil, nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("did", "", "discussion topic ID (required)")
-	cmd.Flags().String("entry", "", "entry ID to reply to (required)")
-	cmd.Flags().String("message", "", "reply message body (required)")
-	cmd.Flags().Bool("dry-run", false, "preview without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	return cmd
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, _ any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			did, _ := cmd.Flags().GetString("did")
+			message, _ := cmd.Flags().GetString("message")
+			var entry canvas.DiscussionEntry
+			var err error
+			if toEntry {
+				entryID, _ := cmd.Flags().GetString("entry")
+				entry, err = canvas.ReplyToEntry(ctx, client, courseID, did, entryID, message)
+			} else {
+				entry, err = canvas.ReplyToDiscussion(ctx, client, courseID, did, message)
+			}
+			if err != nil {
+				return nil, 0, err
+			}
+			return &entry, 200, nil
+		},
+		human: func(w io.Writer, data any, _ *cobra.Command, _ []string) error {
+			entry, _ := data.(*canvas.DiscussionEntry)
+			fmt.Fprintf(w, "Reply posted (entry %s)\n", entry.ID)
+			return nil
+		},
+	})
 }
 
 func newDiscussionsCreateCmd() *cobra.Command {

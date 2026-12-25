@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -35,158 +34,58 @@ func NewAssignmentsCmd() *cobra.Command {
 }
 
 func newAssignmentsListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List assignments for a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			query := url.Values{}
-			if bucket, _ := cmd.Flags().GetString("bucket"); bucket != "" {
-				query.Set("bucket", bucket)
-			}
-			if sort, _ := cmd.Flags().GetString("sort"); sort != "" {
-				query.Set("sort", sort)
-			}
-			if order, _ := cmd.Flags().GetString("order"); order != "" {
-				query.Set("order", order)
-			}
-			if search, _ := cmd.Flags().GetString("search"); search != "" {
-				query.Set("search", search)
-			}
-			if dueBefore, _ := cmd.Flags().GetString("due-before"); dueBefore != "" {
-				query.Set("due_before", dueBefore)
-			}
-			if dueAfter, _ := cmd.Flags().GetString("due-after"); dueAfter != "" {
-				query.Set("due_after", dueAfter)
-			}
-			publishedFilter, _ := cmd.Flags().GetString("published")
-			if includeSubmission, _ := cmd.Flags().GetBool("include-submission"); includeSubmission {
-				query.Set("include[]", "submission")
-			}
-
-			client := newClientFromCfg(cfg)
-			assignments, _, err := canvas.ListAssignments(cmd.Context(), client, courseID, query)
-			if err != nil {
-				if jsonMode {
-					env := output.NewError(&canvas.ErrorInfo{
-						Code:     "CANVAS_API_ERROR",
-						Message:  err.Error(),
-						Category: "api",
-					}, "assignments.list")
-					return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-				}
-				return err
-			}
-
-			if publishedFilter != "" {
-				wantPublished := publishedFilter == "true"
-				filtered := make([]canvas.Assignment, 0, len(assignments))
-				for i := range assignments {
-					if assignments[i].Published == wantPublished {
-						filtered = append(filtered, assignments[i])
-					}
-				}
-				assignments = filtered
-			}
-
-			if jsonMode {
-				env := output.NewSuccess(assignments, "assignments.list", canvas.Meta{
-					Profile: cfg.Profile,
-					BaseURL: cfg.BaseURL,
-				})
-				return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-			}
-
-			w := cmd.OutOrStdout()
-			tbl := output.Table{
-				Headers: []string{"ID", "Name", "Due At", "Points", "Published"},
-			}
-			for i := range assignments {
-				a := &assignments[i]
-				dueAt := "-"
-				if a.DueAt != nil {
-					dueAt = *a.DueAt
-				}
-				published := "no"
-				if a.Published {
-					published = "yes"
-				}
-				tbl.Rows = append(tbl.Rows, []string{
-					a.ID, a.Name, dueAt, formatFloat(a.PointsPossible), published,
-				})
-			}
-			return tbl.Render(w, cfg.OutputNoColor)
+	return newListCommand(listCommandSpec[canvas.Assignment]{
+		use: "list", short: "List assignments for a course", name: "assignments.list", plainErr: true,
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("bucket", "filter by bucket (past|overdue|undated|ungraded|unsubmitted|upcoming|future)", "bucket"),
+			stringFlag("sort", "sort field (due_at|name|position)", "sort"), stringFlag("order", "sort order (asc|desc)", "order"),
+			stringFlag("search", "search assignments by name", "search"), stringFlag("due-before", "filter by due date before", "due_before"),
+			stringFlag("due-after", "filter by due date after", "due_after"), stringFlag("published", "filter by published state (true|false)", ""),
+			boolQueryFlag("include-submission", "include submission data", "include[]", "submission"),
 		},
-	}
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("bucket", "", "filter by bucket (past|overdue|undated|ungraded|unsubmitted|upcoming|future)")
-	cmd.Flags().String("sort", "", "sort field (due_at|name|position)")
-	cmd.Flags().String("order", "", "sort order (asc|desc)")
-	cmd.Flags().String("search", "", "search assignments by name")
-	cmd.Flags().String("due-before", "", "filter by due date before")
-	cmd.Flags().String("due-after", "", "filter by due date after")
-	cmd.Flags().String("published", "", "filter by published state (true|false)")
-	cmd.Flags().Bool("include-submission", false, "include submission data")
-	return cmd
+		required: []string{"course"},
+		fetch:    paginatedCourseList(canvas.ListAssignments),
+		transform: func(cmd *cobra.Command, items []canvas.Assignment) []canvas.Assignment {
+			publishedFilter, _ := cmd.Flags().GetString("published")
+			if publishedFilter == "" {
+				return items
+			}
+			wantPublished := publishedFilter == "true"
+			filtered := make([]canvas.Assignment, 0, len(items))
+			for i := range items {
+				if items[i].Published == wantPublished {
+					filtered = append(filtered, items[i])
+				}
+			}
+			return filtered
+		},
+		headers: []string{"ID", "Name", "Due At", "Points", "Published"},
+		columns: []listColumnSpec[canvas.Assignment]{
+			column(func(a canvas.Assignment) string { return a.ID }), column(func(a canvas.Assignment) string { return a.Name }),
+			column(func(a canvas.Assignment) string {
+				if a.DueAt == nil {
+					return "-"
+				}
+				return *a.DueAt
+			}),
+			column(func(a canvas.Assignment) string { return formatFloat(a.PointsPossible) }),
+			column(func(a canvas.Assignment) string {
+				if a.Published {
+					return "yes"
+				}
+				return "no"
+			}),
+		},
+	})
 }
 
 func newAssignmentsGetCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "get ASSIGNMENT_ID",
-		Short: "Get an assignment by ID",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			assignmentID := args[0]
-
-			client := newClientFromCfg(cfg)
-			assignment, err := canvas.GetAssignment(cmd.Context(), client, courseID, assignmentID)
-			if err != nil {
-				if jsonMode {
-					env := output.NewError(&canvas.ErrorInfo{
-						Code:     "CANVAS_API_ERROR",
-						Message:  err.Error(),
-						Category: "api",
-					}, "assignments.get")
-					return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-				}
-				return err
-			}
-
-			if jsonMode {
-				env := output.NewSuccess(assignment, "assignments.get", canvas.Meta{
-					Profile: cfg.Profile,
-					BaseURL: cfg.BaseURL,
-				})
-				return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-			}
-
-			w := cmd.OutOrStdout()
-			fmt.Fprintf(w, "ID:        %s\n", assignment.ID)
-			fmt.Fprintf(w, "Name:      %s\n", assignment.Name)
-			fmt.Fprintf(w, "Course ID: %s\n", assignment.CourseID)
-			fmt.Fprintf(w, "Points:    %s\n", formatFloat(assignment.PointsPossible))
-			fmt.Fprintf(w, "Published: %v\n", assignment.Published)
+	return newGetCommand(getCommandSpec[canvas.Assignment]{
+		use: "get ASSIGNMENT_ID", short: "Get an assignment by ID", name: "assignments.get", args: cobra.ExactArgs(1), plainErr: true,
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: courseGet(canvas.GetAssignment),
+		render: func(w io.Writer, assignment canvas.Assignment) error {
+			fmt.Fprintf(w, "ID:        %s\nName:      %s\nCourse ID: %s\nPoints:    %s\nPublished: %v\n", assignment.ID, assignment.Name, assignment.CourseID, formatFloat(assignment.PointsPossible), assignment.Published)
 			if assignment.DueAt != nil {
 				fmt.Fprintf(w, "Due At:    %s\n", *assignment.DueAt)
 			}
@@ -195,65 +94,20 @@ func newAssignmentsGetCmd() *cobra.Command {
 			}
 			return nil
 		},
-	}
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	cmd.Flags().String("course", "", "course ID (required)")
-	return cmd
+	})
 }
 
 func newAssignmentGroupsListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "groups",
-		Short: "List assignment groups for a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			client := newClientFromCfg(cfg)
-			groups, err := canvas.ListAssignmentGroups(cmd.Context(), client, courseID)
-			if err != nil {
-				if jsonMode {
-					env := output.NewError(&canvas.ErrorInfo{
-						Code:     "CANVAS_API_ERROR",
-						Message:  err.Error(),
-						Category: "api",
-					}, "assignments.groups")
-					return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-				}
-				return err
-			}
-
-			if jsonMode {
-				env := output.NewSuccess(groups, "assignments.groups", canvas.Meta{
-					Profile: cfg.Profile,
-					BaseURL: cfg.BaseURL,
-				})
-				return writeEnvelope(cmd.OutOrStdout(), cfg, &env)
-			}
-
-			w := cmd.OutOrStdout()
-			tbl := output.Table{
-				Headers: []string{"ID", "Name", "Position", "Weight"},
-			}
-			for _, g := range groups {
-				tbl.Rows = append(tbl.Rows, []string{
-					g.ID, g.Name, fmt.Sprintf("%d", g.Position), formatFloat(g.GroupWeight),
-				})
-			}
-			return tbl.Render(w, cfg.OutputNoColor)
+	return newListCommand(listCommandSpec[canvas.AssignmentGroup]{
+		use: "groups", short: "List assignment groups for a course", name: "assignments.groups", plainErr: true,
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch:   simpleCourseList(canvas.ListAssignmentGroups),
+		headers: []string{"ID", "Name", "Position", "Weight"},
+		columns: []listColumnSpec[canvas.AssignmentGroup]{
+			column(func(g canvas.AssignmentGroup) string { return g.ID }), column(func(g canvas.AssignmentGroup) string { return g.Name }),
+			column(func(g canvas.AssignmentGroup) string { return fmt.Sprintf("%d", g.Position) }), column(func(g canvas.AssignmentGroup) string { return formatFloat(g.GroupWeight) }),
 		},
-	}
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	cmd.Flags().String("course", "", "course ID (required)")
-	return cmd
+	})
 }
 
 func newAssignmentsSubmitCmd() *cobra.Command {
@@ -398,68 +252,39 @@ func newAssignmentsSubmitCmd() *cobra.Command {
 }
 
 func newAssignmentsUpdateCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "update ASSIGNMENT_ID",
-		Short: "Update an assignment",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			dueAt, _ := cmd.Flags().GetString("due-at")
-			if dueAt == "" {
-				return fmt.Errorf("--due-at is required")
-			}
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-
-			assignmentID := args[0]
-
-			path := fmt.Sprintf("/api/v1/courses/%s/assignments/%s", courseID, assignmentID)
-			payload := fmt.Sprintf(`{"assignment":{"due_at":%q}}`, dueAt)
-
-			spec := MutationSpec{
-				Command:        "assignments.update",
-				Level:          safety.LowRiskWrite,
-				Method:         "PUT",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, assignmentID},
-				PayloadSummary: fmt.Sprintf("due_at=%s", dueAt),
-				AuditBody:      payload,
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), false, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					updates := map[string]any{"due_at": dueAt}
-					_, err := canvas.UpdateAssignment(ctx, client, courseID, assignmentID, updates)
-					if err != nil {
-						return nil, 0, err
-					}
-					return nil, 200, nil
-				},
-				func(w io.Writer, _ any) error {
-					fmt.Fprintf(w, "Assignment %s updated (due_at: %s)\n", assignmentID, dueAt)
-					return nil
-				},
-			)
+	return newMutationCommand(&mutationCommandSpec{
+		use: "update ASSIGNMENT_ID", short: "Update an assignment", args: cobra.ExactArgs(1), dryRunUsage: "preview mutation without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("due-at", "new due date (ISO 8601 format, required)", ""),
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("due-at", "", "new due date (ISO 8601 format, required)")
-	cmd.Flags().Bool("dry-run", false, "preview mutation without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	return cmd
+		required: []string{"course", "due-at"},
+		prepare: func(cmd *cobra.Command, args []string) (*MutationSpec, any, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			dueAt, _ := cmd.Flags().GetString("due-at")
+			payload := fmt.Sprintf(`{"assignment":{"due_at":%q}}`, dueAt)
+			return &MutationSpec{
+				Command: "assignments.update", Level: safety.LowRiskWrite, Method: "PUT",
+				Path: fmt.Sprintf("/api/v1/courses/%s/assignments/%s", courseID, args[0]), ResourceIDs: []string{courseID, args[0]},
+				PayloadSummary: fmt.Sprintf("due_at=%s", dueAt), AuditBody: payload,
+			}, nil, nil
+		},
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, args []string, _ any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			dueAt, _ := cmd.Flags().GetString("due-at")
+			_, err := canvas.UpdateAssignment(ctx, client, courseID, args[0], map[string]any{"due_at": dueAt})
+			if err != nil {
+				return nil, 0, err
+			}
+			return nil, 200, nil
+		},
+		human: func(w io.Writer, _ any, cmd *cobra.Command, args []string) error {
+			dueAt, _ := cmd.Flags().GetString("due-at")
+			fmt.Fprintf(w, "Assignment %s updated (due_at: %s)\n", args[0], dueAt)
+			return nil
+		},
+	})
 }
 
-// formatFloat formats a float64 for display, removing trailing zeros.
 func formatFloat(f float64) string {
 	return fmt.Sprintf("%g", f)
 }
