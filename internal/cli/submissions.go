@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -72,113 +73,72 @@ func NewSubmissionsCmd() *cobra.Command {
 }
 
 func newSubmissionsListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List submissions for an assignment",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(cmd.Context())
-			jsonMode := isJSONMode(cmd)
-
+	return newListCommand(listCommandSpec[canvas.Submission]{
+		use: "list", short: "List submissions for an assignment", name: "submissions.list",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("assignment", "assignment ID (required)", ""),
+		},
+		required: []string{"course", "assignment"},
+		fetch: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, _ url.Values) ([]canvas.Submission, error) {
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			if assignmentID == "" {
-				return fmt.Errorf("--assignment is required")
-			}
-
-			submissions, _, err := canvas.ListSubmissions(cmd.Context(), client, courseID, assignmentID, &canvas.RequestOptions{})
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "submissions.list", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, submissions, "submissions.list", jsonMode, func(w io.Writer) error {
-				for i := range submissions {
-					sub := &submissions[i]
-					userName := ""
-					if sub.User != nil {
-						userName = sub.User.Name
-					}
-					scoreStr := ""
-					if sub.Score != nil {
-						scoreStr = fmt.Sprintf("%g", *sub.Score)
-					}
-					submittedStr := ""
-					if sub.SubmittedAt != nil {
-						submittedStr = *sub.SubmittedAt
-					}
-					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", sub.ID, userName, sub.WorkflowState, scoreStr, submittedStr)
-				}
-				return nil
-			})
+			items, _, err := canvas.ListSubmissions(ctx, client, courseID, assignmentID, &canvas.RequestOptions{})
+			return items, err
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("assignment", "", "assignment ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		columns: []listColumnSpec[canvas.Submission]{
+			column(func(s canvas.Submission) string { return s.ID }),
+			column(func(s canvas.Submission) string {
+				if s.User == nil {
+					return ""
+				}
+				return s.User.Name
+			}),
+			column(func(s canvas.Submission) string { return s.WorkflowState }),
+			column(func(s canvas.Submission) string {
+				if s.Score == nil {
+					return ""
+				}
+				return fmt.Sprintf("%g", *s.Score)
+			}),
+			column(func(s canvas.Submission) string {
+				if s.SubmittedAt == nil {
+					return ""
+				}
+				return *s.SubmittedAt
+			}),
+		},
+	})
 }
 
 func newSubmissionsGetCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "get",
-		Short: "Get a submission for a specific user and assignment",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(cmd.Context())
-			jsonMode := isJSONMode(cmd)
-
+	return newGetCommand(getCommandSpec[canvas.Submission]{
+		use: "get", short: "Get a submission for a specific user and assignment", name: "submissions.get",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("assignment", "assignment ID (required)", ""),
+			stringFlag("user", "user ID or 'self' (required)", ""),
+		},
+		required: []string{"course", "assignment", "user"},
+		fetch: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string) (canvas.Submission, error) {
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
 			userID, _ := cmd.Flags().GetString("user")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			if assignmentID == "" {
-				return fmt.Errorf("--assignment is required")
-			}
-			if userID == "" {
-				return fmt.Errorf("--user is required")
-			}
-
-			sub, err := canvas.GetSubmission(cmd.Context(), client, courseID, assignmentID, userID)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "submissions.get", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, sub, "submissions.get", jsonMode, func(w io.Writer) error {
-				fmt.Fprintf(w, "ID:             %s\n", sub.ID)
-				fmt.Fprintf(w, "User ID:        %s\n", sub.UserID)
-				fmt.Fprintf(w, "Assignment ID:  %s\n", sub.AssignmentID)
-				fmt.Fprintf(w, "State:          %s\n", sub.WorkflowState)
-				if sub.SubmittedAt != nil {
-					fmt.Fprintf(w, "Submitted At:   %s\n", *sub.SubmittedAt)
-				}
-				if sub.Score != nil {
-					fmt.Fprintf(w, "Score:          %g\n", *sub.Score)
-				}
-				if sub.Grade != nil {
-					fmt.Fprintf(w, "Grade:          %s\n", *sub.Grade)
-				}
-				fmt.Fprintf(w, "Late:           %t\n", sub.Late)
-				fmt.Fprintf(w, "Missing:        %t\n", sub.Missing)
-				return nil
-			})
+			return canvas.GetSubmission(ctx, client, courseID, assignmentID, userID)
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("assignment", "", "assignment ID (required)")
-	cmd.Flags().String("user", "", "user ID or 'self' (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		render: func(w io.Writer, sub canvas.Submission) error {
+			fmt.Fprintf(w, "ID:             %s\nUser ID:        %s\nAssignment ID:  %s\nState:          %s\n", sub.ID, sub.UserID, sub.AssignmentID, sub.WorkflowState)
+			if sub.SubmittedAt != nil {
+				fmt.Fprintf(w, "Submitted At:   %s\n", *sub.SubmittedAt)
+			}
+			if sub.Score != nil {
+				fmt.Fprintf(w, "Score:          %g\n", *sub.Score)
+			}
+			if sub.Grade != nil {
+				fmt.Fprintf(w, "Grade:          %s\n", *sub.Grade)
+			}
+			fmt.Fprintf(w, "Late:           %t\nMissing:        %t\n", sub.Late, sub.Missing)
+			return nil
+		},
+	})
 }
 
 func newSubmissionsDownloadCmd() *cobra.Command {

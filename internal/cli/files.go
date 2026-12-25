@@ -30,76 +30,26 @@ func NewFilesCmd() *cobra.Command {
 }
 
 func newFilesListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List files in a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(cmd.Context())
-
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			files, _, err := canvas.ListFiles(cmd.Context(), client, courseID, nil)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "files.list", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, files, "files.list", jsonMode, func(w io.Writer) error {
-				for i := range files {
-					f := &files[i]
-					fmt.Fprintf(w, "%s\t%s\t%d\t%s\n", f.ID, f.DisplayName, f.Size, f.ContentType)
-				}
-				return nil
-			})
+	return newListCommand(listCommandSpec[canvas.File]{
+		use: "list", short: "List files in a course", name: "files.list",
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: paginatedCourseList(canvas.ListFiles),
+		columns: []listColumnSpec[canvas.File]{
+			column(func(f canvas.File) string { return f.ID }), column(func(f canvas.File) string { return f.DisplayName }),
+			column(func(f canvas.File) string { return fmt.Sprintf("%d", f.Size) }), column(func(f canvas.File) string { return f.ContentType }),
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newFilesGetCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "get FILE_ID",
-		Short: "Get a file by ID",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(cmd.Context())
-
-			fileID := args[0]
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			file, err := canvas.GetFile(cmd.Context(), client, fileID)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "files.get", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, file, "files.get", jsonMode, func(w io.Writer) error {
-				fmt.Fprintf(w, "ID:           %s\n", file.ID)
-				fmt.Fprintf(w, "Display Name: %s\n", file.DisplayName)
-				fmt.Fprintf(w, "Filename:     %s\n", file.Filename)
-				fmt.Fprintf(w, "Content Type: %s\n", file.ContentType)
-				fmt.Fprintf(w, "Size:         %d\n", file.Size)
-				fmt.Fprintf(w, "Created At:   %s\n", file.CreatedAt)
-				fmt.Fprintf(w, "Updated At:   %s\n", file.UpdatedAt)
-				return nil
-			})
+	return newGetCommand(getCommandSpec[canvas.File]{
+		use: "get FILE_ID", short: "Get a file by ID", name: "files.get", args: cobra.ExactArgs(1),
+		fetch: argGet(canvas.GetFile),
+		render: func(w io.Writer, file canvas.File) error {
+			fmt.Fprintf(w, "ID:           %s\nDisplay Name: %s\nFilename:     %s\nContent Type: %s\nSize:         %d\nCreated At:   %s\nUpdated At:   %s\n", file.ID, file.DisplayName, file.Filename, file.ContentType, file.Size, file.CreatedAt, file.UpdatedAt)
+			return nil
 		},
-	}
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newFilesDownloadCmd() *cobra.Command {

@@ -28,82 +28,32 @@ func NewAnnouncementsCmd() *cobra.Command {
 }
 
 func newAnnouncementsListCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "list",
-		Short: "List announcements for a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
-			}
-			cfg := GetConfig(cmd.Context())
-
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			announcements, _, err := canvas.ListAnnouncements(cmd.Context(), client, courseID, nil)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "announcements.list", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, announcements, "announcements.list", jsonMode, func(w io.Writer) error {
-				for _, a := range announcements {
-					fmt.Fprintf(w, "%s\t%s\n", a.ID, a.Title)
-				}
-				return nil
-			})
+	return newListCommand(listCommandSpec[canvas.DiscussionTopic]{
+		use: "list", short: "List announcements for a course", name: "announcements.list",
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: paginatedCourseList(canvas.ListAnnouncements),
+		columns: []listColumnSpec[canvas.DiscussionTopic]{
+			column(func(a canvas.DiscussionTopic) string { return a.ID }), column(func(a canvas.DiscussionTopic) string { return a.Title }),
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newAnnouncementsGetCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "get ANNOUNCEMENT_ID",
-		Short: "Get an announcement by ID",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, err := getClientFromContext(cmd.Context())
-			if err != nil {
-				return err
+	return newGetCommand(getCommandSpec[canvas.DiscussionTopic]{
+		use: "get ANNOUNCEMENT_ID", short: "Get an announcement by ID", name: "announcements.get", args: cobra.ExactArgs(1),
+		flags: []cliFlagSpec{stringFlag("course", "course ID (required)", "")}, required: []string{"course"},
+		fetch: courseGet(canvas.GetAnnouncement),
+		render: func(w io.Writer, topic canvas.DiscussionTopic) error {
+			fmt.Fprintf(w, "ID:       %s\nTitle:    %s\nMessage:  %s\n", topic.ID, topic.Title, topic.Message)
+			postedAt := "n/a"
+			if topic.PostedAt != nil {
+				postedAt = *topic.PostedAt
 			}
-			cfg := GetConfig(cmd.Context())
-
-			jsonMode, _ := cmd.Flags().GetBool("json")
-			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			announcementID := args[0]
-
-			topic, err := canvas.GetAnnouncement(cmd.Context(), client, courseID, announcementID)
-			if err != nil {
-				return writeError(cmd.OutOrStdout(), cfg, err, "announcements.get", jsonMode)
-			}
-
-			return writeOutput(cmd.OutOrStdout(), cfg, topic, "announcements.get", jsonMode, func(w io.Writer) error {
-				fmt.Fprintf(w, "ID:       %s\n", topic.ID)
-				fmt.Fprintf(w, "Title:    %s\n", topic.Title)
-				fmt.Fprintf(w, "Message:  %s\n", topic.Message)
-				postedAt := "n/a"
-				if topic.PostedAt != nil {
-					postedAt = *topic.PostedAt
-				}
-				fmt.Fprintf(w, "PostedAt: %s\n", postedAt)
-				fmt.Fprintf(w, "UserName: %s\n", topic.UserName)
-				return nil
-			})
+			fmt.Fprintf(w, "PostedAt: %s\n", postedAt)
+			fmt.Fprintf(w, "UserName: %s\n", topic.UserName)
+			return nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+	})
 }
 
 func newAnnouncementsCreateCmd() *cobra.Command {

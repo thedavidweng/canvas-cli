@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/google/uuid"
@@ -154,6 +155,250 @@ func writeAuditWithResource(cfg *config.ResolvedConfig, command, method, path, b
 		DryRun:         dryRun,
 		Success:        success,
 	})
+}
+
+type cliFlagKind int
+
+const (
+	stringCLIFlag cliFlagKind = iota
+	boolCLIFlag
+)
+
+type cliFlagSpec struct {
+	name       string
+	usage      string
+	kind       cliFlagKind
+	queryKey   string
+	queryValue string
+	csv        bool
+}
+
+func stringFlag(name, usage, queryKey string) cliFlagSpec {
+	return cliFlagSpec{name: name, usage: usage, kind: stringCLIFlag, queryKey: queryKey}
+}
+
+func csvFlag(name, usage, queryKey string) cliFlagSpec {
+	return cliFlagSpec{name: name, usage: usage, kind: stringCLIFlag, queryKey: queryKey, csv: true}
+}
+
+func boolQueryFlag(name, usage, queryKey, queryValue string) cliFlagSpec {
+	return cliFlagSpec{name: name, usage: usage, kind: boolCLIFlag, queryKey: queryKey, queryValue: queryValue}
+}
+
+type listColumnSpec[T any] struct {
+	value func(T) string
+}
+
+func column[T any](value func(T) string) listColumnSpec[T] {
+	return listColumnSpec[T]{value: value}
+}
+
+func paginatedList[T any](fn func(context.Context, *canvas.Client, url.Values) ([]T, canvas.PaginationMeta, error)) func(context.Context, *canvas.Client, *cobra.Command, []string, url.Values) ([]T, error) {
+	return func(ctx context.Context, client *canvas.Client, _ *cobra.Command, _ []string, query url.Values) ([]T, error) {
+		items, _, err := fn(ctx, client, query)
+		return items, err
+	}
+}
+
+func paginatedCourseList[T any](fn func(context.Context, *canvas.Client, string, url.Values) ([]T, canvas.PaginationMeta, error)) func(context.Context, *canvas.Client, *cobra.Command, []string, url.Values) ([]T, error) {
+	return func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, query url.Values) ([]T, error) {
+		courseID, _ := cmd.Flags().GetString("course")
+		items, _, err := fn(ctx, client, courseID, query)
+		return items, err
+	}
+}
+
+func simpleCourseList[T any](fn func(context.Context, *canvas.Client, string) ([]T, error)) func(context.Context, *canvas.Client, *cobra.Command, []string, url.Values) ([]T, error) {
+	return func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, _ url.Values) ([]T, error) {
+		courseID, _ := cmd.Flags().GetString("course")
+		return fn(ctx, client, courseID)
+	}
+}
+
+func courseGet[T any](fn func(context.Context, *canvas.Client, string, string) (T, error)) func(context.Context, *canvas.Client, *cobra.Command, []string) (T, error) {
+	return func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, args []string) (T, error) {
+		courseID, _ := cmd.Flags().GetString("course")
+		return fn(ctx, client, courseID, args[0])
+	}
+}
+
+func argGet[T any](fn func(context.Context, *canvas.Client, string) (T, error)) func(context.Context, *canvas.Client, *cobra.Command, []string) (T, error) {
+	return func(ctx context.Context, client *canvas.Client, _ *cobra.Command, args []string) (T, error) {
+		return fn(ctx, client, args[0])
+	}
+}
+
+type listCommandSpec[T any] struct {
+	use       string
+	short     string
+	name      string
+	args      cobra.PositionalArgs
+	flags     []cliFlagSpec
+	required  []string
+	query     func(*cobra.Command, url.Values)
+	fetch     func(context.Context, *canvas.Client, *cobra.Command, []string, url.Values) ([]T, error)
+	transform func(*cobra.Command, []T) []T
+	render    func(io.Writer, []T) error
+	headers   []string
+	columns   []listColumnSpec[T]
+	plainErr  bool
+}
+
+func newListCommand[T any](spec listCommandSpec[T]) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   spec.use,
+		Short: spec.short,
+		Args:  spec.args,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			client, err := getClientFromContext(ctx)
+			if err != nil {
+				return err
+			}
+			cfg := GetConfig(ctx)
+			for _, name := range spec.required {
+				v, _ := cmd.Flags().GetString(name)
+				if v == "" {
+					return fmt.Errorf("--%s is required", name)
+				}
+			}
+			jsonMode := isJSONMode(cmd)
+
+			query := url.Values{}
+			for _, flag := range spec.flags {
+				if flag.queryKey == "" {
+					continue
+				}
+				if flag.kind == boolCLIFlag {
+					if v, _ := cmd.Flags().GetBool(flag.name); v {
+						query.Add(flag.queryKey, flag.queryValue)
+					}
+					continue
+				}
+				v, _ := cmd.Flags().GetString(flag.name)
+				if v == "" {
+					continue
+				}
+				if flag.csv {
+					for _, part := range splitCSV(v) {
+						query.Add(flag.queryKey, part)
+					}
+				} else {
+					query.Set(flag.queryKey, v)
+				}
+			}
+			if spec.query != nil {
+				spec.query(cmd, query)
+			}
+
+			items, err := spec.fetch(ctx, client, cmd, args, query)
+			if err != nil {
+				if spec.plainErr && !jsonMode {
+					return err
+				}
+				return writeError(cmd.OutOrStdout(), cfg, err, spec.name, jsonMode)
+			}
+			if spec.transform != nil {
+				items = spec.transform(cmd, items)
+			}
+
+			return writeOutput(cmd.OutOrStdout(), cfg, items, spec.name, jsonMode, func(w io.Writer) error {
+				if spec.render != nil {
+					return spec.render(w, items)
+				}
+				if len(spec.headers) == 0 {
+					for _, item := range items {
+						values := make([]string, 0, len(spec.columns))
+						for _, col := range spec.columns {
+							values = append(values, col.value(item))
+						}
+						for i, value := range values {
+							if i > 0 {
+								fmt.Fprint(w, "\t")
+							}
+							fmt.Fprint(w, value)
+						}
+						fmt.Fprintln(w)
+					}
+					return nil
+				}
+				tbl := output.Table{Headers: spec.headers}
+				for _, item := range items {
+					row := make([]string, 0, len(spec.columns))
+					for _, col := range spec.columns {
+						row = append(row, col.value(item))
+					}
+					tbl.Rows = append(tbl.Rows, row)
+				}
+				return tbl.Render(w, cfg.OutputNoColor)
+			})
+		},
+	}
+	for _, flag := range spec.flags {
+		if flag.kind == boolCLIFlag {
+			cmd.Flags().Bool(flag.name, false, flag.usage)
+		} else {
+			cmd.Flags().String(flag.name, "", flag.usage)
+		}
+	}
+	cmd.Flags().Bool("json", false, "output JSON envelope")
+	return cmd
+}
+
+type getCommandSpec[T any] struct {
+	use      string
+	short    string
+	name     string
+	args     cobra.PositionalArgs
+	flags    []cliFlagSpec
+	required []string
+	fetch    func(context.Context, *canvas.Client, *cobra.Command, []string) (T, error)
+	render   func(io.Writer, T) error
+	plainErr bool
+}
+
+func newGetCommand[T any](spec getCommandSpec[T]) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   spec.use,
+		Short: spec.short,
+		Args:  spec.args,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			client, err := getClientFromContext(ctx)
+			if err != nil {
+				return err
+			}
+			cfg := GetConfig(ctx)
+			for _, name := range spec.required {
+				v, _ := cmd.Flags().GetString(name)
+				if v == "" {
+					return fmt.Errorf("--%s is required", name)
+				}
+			}
+			jsonMode := isJSONMode(cmd)
+
+			item, err := spec.fetch(ctx, client, cmd, args)
+			if err != nil {
+				if spec.plainErr && !jsonMode {
+					return err
+				}
+				return writeError(cmd.OutOrStdout(), cfg, err, spec.name, jsonMode)
+			}
+
+			return writeOutput(cmd.OutOrStdout(), cfg, item, spec.name, jsonMode, func(w io.Writer) error {
+				return spec.render(w, item)
+			})
+		},
+	}
+	for _, flag := range spec.flags {
+		if flag.kind == boolCLIFlag {
+			cmd.Flags().Bool(flag.name, false, flag.usage)
+		} else {
+			cmd.Flags().String(flag.name, "", flag.usage)
+		}
+	}
+	cmd.Flags().Bool("json", false, "output JSON envelope")
+	return cmd
 }
 
 func truncateString(s string, maxLen int) string {

@@ -33,145 +33,84 @@ func NewGradingCmd() *cobra.Command {
 }
 
 func newGradeSetCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "set",
-		Short: "Set a grade for a submission",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
+	return newMutationCommand(&mutationCommandSpec{
+		use: "set", short: "Set a grade for a submission", json: true, dryRunUsage: "preview without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("assignment", "assignment ID (required)", ""), stringFlag("user", "user ID (required)", ""),
+			stringFlag("score", "grade score (required)", ""),
+		},
+		required: []string{"course", "assignment", "user", "score"},
+		prepare: func(cmd *cobra.Command, _ []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
 			userID, _ := cmd.Flags().GetString("user")
 			score, _ := cmd.Flags().GetString("score")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			if assignmentID == "" {
-				return fmt.Errorf("--assignment is required")
-			}
-			if userID == "" {
-				return fmt.Errorf("--user is required")
-			}
-			if score == "" {
-				return fmt.Errorf("--score is required")
-			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID)
 			payload := fmt.Sprintf(`{"submission":{"posted_grade":%q}}`, score)
-
-			spec := MutationSpec{
-				Command:        "grade.set",
-				Level:          safety.HighRiskWrite,
-				Method:         "PUT",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, assignmentID, userID},
-				PayloadSummary: payload,
-				AuditBody:      payload,
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), jsonMode, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					sub, err := canvas.SetGrade(ctx, client, courseID, assignmentID, userID, score)
-					if err != nil {
-						return nil, 0, err
-					}
-					return sub, 200, nil
-				},
-				func(w io.Writer, _ any) error {
-					fmt.Fprintf(w, "Grade set to %s for user %s on assignment %s\n", score, userID, assignmentID)
-					return nil
-				},
-			)
+			return &MutationSpec{
+				Command: "grade.set", Level: safety.HighRiskWrite, Method: "PUT",
+				Path:        fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID),
+				ResourceIDs: []string{courseID, assignmentID, userID}, PayloadSummary: payload, AuditBody: payload,
+			}, nil, nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("assignment", "", "assignment ID (required)")
-	cmd.Flags().String("user", "", "user ID (required)")
-	cmd.Flags().String("score", "", "grade score (required)")
-	cmd.Flags().Bool("dry-run", false, "preview without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, _ any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			score, _ := cmd.Flags().GetString("score")
+			sub, err := canvas.SetGrade(ctx, client, courseID, assignmentID, userID, score)
+			if err != nil {
+				return nil, 0, err
+			}
+			return sub, 200, nil
+		},
+		human: func(w io.Writer, _ any, cmd *cobra.Command, _ []string) error {
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			score, _ := cmd.Flags().GetString("score")
+			fmt.Fprintf(w, "Grade set to %s for user %s on assignment %s\n", score, userID, assignmentID)
+			return nil
+		},
+	})
 }
 
 func newGradeCommentCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "comment",
-		Short: "Add a comment to a submission",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
+	return newMutationCommand(&mutationCommandSpec{
+		use: "comment", short: "Add a comment to a submission", json: true, dryRunUsage: "preview without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("assignment", "assignment ID (required)", ""), stringFlag("user", "user ID (required)", ""),
+			stringFlag("comment", "comment text (required)", ""),
+		},
+		required: []string{"course", "assignment", "user", "comment"},
+		prepare: func(cmd *cobra.Command, _ []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
 			userID, _ := cmd.Flags().GetString("user")
 			comment, _ := cmd.Flags().GetString("comment")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			if assignmentID == "" {
-				return fmt.Errorf("--assignment is required")
-			}
-			if userID == "" {
-				return fmt.Errorf("--user is required")
-			}
-			if comment == "" {
-				return fmt.Errorf("--comment is required")
-			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID)
 			payload := fmt.Sprintf(`{"comment":{"text_comment":%q}}`, comment)
-
-			spec := MutationSpec{
-				Command:        "grade.comment",
-				Level:          safety.HighRiskWrite,
-				Method:         "PUT",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, assignmentID, userID},
-				PayloadSummary: payload,
-				AuditBody:      payload,
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), jsonMode, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					sub, err := canvas.AddComment(ctx, client, courseID, assignmentID, userID, comment)
-					if err != nil {
-						return nil, 0, err
-					}
-					return sub, 200, nil
-				},
-				func(w io.Writer, _ any) error {
-					fmt.Fprintf(w, "Comment added for user %s on assignment %s\n", userID, assignmentID)
-					return nil
-				},
-			)
+			return &MutationSpec{
+				Command: "grade.comment", Level: safety.HighRiskWrite, Method: "PUT",
+				Path:        fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID),
+				ResourceIDs: []string{courseID, assignmentID, userID}, PayloadSummary: payload, AuditBody: payload,
+			}, nil, nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("assignment", "", "assignment ID (required)")
-	cmd.Flags().String("user", "", "user ID (required)")
-	cmd.Flags().String("comment", "", "comment text (required)")
-	cmd.Flags().Bool("dry-run", false, "preview without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, _ any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			comment, _ := cmd.Flags().GetString("comment")
+			sub, err := canvas.AddComment(ctx, client, courseID, assignmentID, userID, comment)
+			if err != nil {
+				return nil, 0, err
+			}
+			return sub, 200, nil
+		},
+		human: func(w io.Writer, _ any, cmd *cobra.Command, _ []string) error {
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			fmt.Fprintf(w, "Comment added for user %s on assignment %s\n", userID, assignmentID)
+			return nil
+		},
+	})
 }
 
 // GradeImportResult holds the result of a CLI grade import operation.
@@ -302,87 +241,56 @@ func newGradeImportCmd() *cobra.Command {
 }
 
 func newGradeRubricCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "rubric",
-		Short: "Submit a rubric assessment for a submission",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
+	return newMutationCommand(&mutationCommandSpec{
+		use: "rubric", short: "Submit a rubric assessment for a submission", json: true, dryRunUsage: "preview without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("assignment", "assignment ID (required)", ""), stringFlag("user", "user ID (required)", ""),
+			stringFlag("rubric-json", "path to rubric assessment JSON file (required)", ""),
+		},
+		required: []string{"course", "assignment", "user", "rubric-json"},
+		prepare: func(cmd *cobra.Command, _ []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
 			userID, _ := cmd.Flags().GetString("user")
 			rubricJSONPath, _ := cmd.Flags().GetString("rubric-json")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			if assignmentID == "" {
-				return fmt.Errorf("--assignment is required")
-			}
-			if userID == "" {
-				return fmt.Errorf("--user is required")
-			}
-			if rubricJSONPath == "" {
-				return fmt.Errorf("--rubric-json is required")
-			}
-
 			data, err := os.ReadFile(rubricJSONPath)
 			if err != nil {
-				return fmt.Errorf("read rubric JSON: %w", err)
+				return nil, nil, fmt.Errorf("read rubric JSON: %w", err)
 			}
 			var rubricAssessment map[string]any
 			if err := json.Unmarshal(data, &rubricAssessment); err != nil {
-				return fmt.Errorf("parse rubric JSON: %w", err)
+				return nil, nil, fmt.Errorf("parse rubric JSON: %w", err)
 			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID)
 			summary := fmt.Sprintf("rubric assessment with %d criteria", len(rubricAssessment))
-
-			spec := MutationSpec{
-				Command:        "grade.rubric",
-				Level:          safety.HighRiskWrite,
-				Method:         "PUT",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, assignmentID, userID},
-				PayloadSummary: summary,
-				AuditBody:      summary,
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), jsonMode, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					sub, err := canvas.GradeRubric(ctx, client, courseID, assignmentID, userID, rubricAssessment)
-					if err != nil {
-						return nil, 0, err
-					}
-					return sub, 200, nil
-				},
-				func(w io.Writer, _ any) error {
-					fmt.Fprintf(w, "Rubric assessment submitted for user %s on assignment %s\n", userID, assignmentID)
-					return nil
-				},
-			)
+			return &MutationSpec{
+				Command: "grade.rubric", Level: safety.HighRiskWrite, Method: "PUT",
+				Path:        fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID),
+				ResourceIDs: []string{courseID, assignmentID, userID}, PayloadSummary: summary, AuditBody: summary,
+			}, rubricAssessment, nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("assignment", "", "assignment ID (required)")
-	cmd.Flags().String("user", "", "user ID (required)")
-	cmd.Flags().String("rubric-json", "", "path to rubric assessment JSON file (required)")
-	cmd.Flags().Bool("dry-run", false, "preview without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, state any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			rubricAssessment, ok := state.(map[string]any)
+			if !ok {
+				return nil, 0, fmt.Errorf("invalid rubric assessment state")
+			}
+			sub, err := canvas.GradeRubric(ctx, client, courseID, assignmentID, userID, rubricAssessment)
+			if err != nil {
+				return nil, 0, err
+			}
+			return sub, 200, nil
+		},
+		human: func(w io.Writer, _ any, cmd *cobra.Command, _ []string) error {
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			fmt.Fprintf(w, "Rubric assessment submitted for user %s on assignment %s\n", userID, assignmentID)
+			return nil
+		},
+	})
 }
 
-// parseGradeCSV reads a CSV file and returns a map of user_id -> score.
-// The CSV must have headers: user_id,score
 func parseGradeCSV(path string) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
