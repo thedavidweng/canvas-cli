@@ -66,10 +66,7 @@ type ExportResult struct {
 	ExportMeta       ExportMeta        `json:"_export_meta"`
 }
 
-// MarshalJSON writes the result directly: section items are already compact
-// JSON bytes, so they are copied verbatim instead of being compacted again by
-// the encoding/json round trip. Output is byte-identical to the standard
-// encoding (same field order, same omitempty semantics, compact separators).
+// MarshalJSON copies already-compact section JSON verbatim, byte-identical to encoding/json.
 func (r *ExportResult) MarshalJSON() ([]byte, error) {
 	buf := make([]byte, 0, 4096)
 	buf = append(buf, '{')
@@ -205,9 +202,7 @@ func isJSONSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-// scanJSONValue returns the index one past the end of the JSON value starting
-// at data[start], without validating literals. String scanning uses
-// bytes.IndexByte (SIMD) with a backslash-parity check for escapes.
+// scanJSONValue returns the index one past the JSON value starting at data[start].
 func scanJSONValue(data []byte, start int) (int, error) {
 	i := start
 	depth := 0
@@ -733,18 +728,14 @@ func runSection(ctx context.Context, client *canvas.Client, courseID, section st
 	}
 }
 
-// moduleProbe is the narrow shape used to decide whether a module needs its
-// items fetched separately. Everything else in the module object passes
-// through as raw bytes.
+// moduleProbe is the narrow shape used to decide whether a module needs its items fetched separately.
 type moduleProbe struct {
 	ID         json.RawMessage `json:"id"`
 	Items      json.RawMessage `json:"items"`
 	ItemsCount float64         `json:"items_count"`
 }
 
-// moduleNeedsItems mirrors the legacy tree-based heuristic: fan out when the
-// module has no inline items array (or an empty/non-array one), a positive
-// items_count, and a numeric id.
+// moduleNeedsItems mirrors the legacy tree-based heuristic for fetching module items.
 func moduleNeedsItems(probe moduleProbe) (moduleID int, ok bool) {
 	if probe.ItemsCount <= 0 {
 		return 0, false
@@ -768,9 +759,7 @@ func moduleNeedsItems(probe moduleProbe) (moduleID int, ok bool) {
 	return int(idFloat), true
 }
 
-// injectModuleItems merges fetched item bytes into the module object. This
-// fallback path is rare (only modules without inline items), so it decodes
-// the one module object into a tree and re-marshals; items themselves stay raw.
+// injectModuleItems merges fetched item bytes into the module object.
 func injectModuleItems(module json.RawMessage, items []json.RawMessage) json.RawMessage {
 	var m map[string]any
 	if err := json.Unmarshal(module, &m); err != nil {
