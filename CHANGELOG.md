@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1](https://github.com/thedavidweng/canvas-cli/compare/v0.6.0...v0.6.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* keep export-context comments within the comment budget ([39dce5d](https://github.com/thedavidweng/canvas-cli/commit/39dce5dd04620a746865ef804105db3bd32ee8e8))
+
+
+### Performance
+
+* **export-context:** stream json.RawMessage instead of any trees ([#79](https://github.com/thedavidweng/canvas-cli/issues/79)) ([50bfd91](https://github.com/thedavidweng/canvas-cli/commit/50bfd9112ae2437b1058fa4dc69d36f3301c67a9))
+* reuse canvas HTTP transports ([#78](https://github.com/thedavidweng/canvas-cli/issues/78)) ([c08b96c](https://github.com/thedavidweng/canvas-cli/commit/c08b96cf12fbbbd2d5fe4caefc2d42ec213f082d))
+
+
+### Refactoring
+
+* **cli:** deduplicate list command construction ([#81](https://github.com/thedavidweng/canvas-cli/issues/81)) ([0c55824](https://github.com/thedavidweng/canvas-cli/commit/0c5582422f89624c5a2075a79dd9cc18663cf7e5))
+
 ## [0.6.0](https://github.com/thedavidweng/canvas-cli/compare/v0.5.5...v0.6.0) (2026-12-25)
 
 
