@@ -8,8 +8,126 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (rt roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return rt(req)
+}
+
+func testRoundTripResponse(req *http.Request, status int) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}
+}
+
+func runConcurrentRoundTrips(t *testing.T, transport *Transport, workers int) {
+	t.Helper()
+	target := transport.Origin.String() + "/api/v1/courses"
+	results := make(chan error, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			req, err := http.NewRequest(http.MethodGet, target, strings.NewReader(""))
+			if err == nil {
+				var resp *http.Response
+				resp, err = transport.RoundTrip(req)
+				if err == nil {
+					if resp == nil {
+						err = fmt.Errorf("missing response")
+					} else {
+						if resp.StatusCode != http.StatusOK {
+							err = fmt.Errorf("status = %d, want 200", resp.StatusCode)
+						}
+						resp.Body.Close()
+					}
+				}
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	for err := range results {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestTransportConcurrentRequestsOverlap(t *testing.T) {
+	const workers = 8
+	var active, maxActive atomic.Int32
+	transport := &Transport{
+		Origin: &url.URL{Scheme: "https", Host: "canvas.example"},
+		Token:  "valid",
+		Base: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			current := active.Add(1)
+			for {
+				max := maxActive.Load()
+				if current <= max || maxActive.CompareAndSwap(max, current) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			active.Add(-1)
+			return testRoundTripResponse(req, http.StatusOK), nil
+		}),
+	}
+	runConcurrentRoundTrips(t, transport, workers)
+	if got := maxActive.Load(); got != workers {
+		t.Fatalf("max concurrent RoundTrips = %d, want %d", got, workers)
+	}
+}
+
+func TestTransportConcurrent401RefreshesOnce(t *testing.T) {
+	const workers = 8
+	var expired, refreshes atomic.Int32
+	release := make(chan struct{})
+	transport := &Transport{
+		Origin: &url.URL{Scheme: "https", Host: "canvas.example"},
+		Token:  "expired",
+		Base: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Header.Get("Authorization") != "Bearer refreshed" {
+				if expired.Add(1) == workers {
+					close(release)
+				}
+				select {
+				case <-release:
+					return testRoundTripResponse(req, http.StatusUnauthorized), nil
+				case <-time.After(5 * time.Second):
+					return testRoundTripResponse(req, http.StatusInternalServerError), nil
+				}
+			}
+			return testRoundTripResponse(req, http.StatusOK), nil
+		}),
+		Refresh: func(context.Context) (string, error) {
+			refreshes.Add(1)
+			time.Sleep(20 * time.Millisecond)
+			return "refreshed", nil
+		},
+	}
+	runConcurrentRoundTrips(t, transport, workers)
+	if got := expired.Load(); got != workers {
+		t.Fatalf("expired requests = %d, want %d", got, workers)
+	}
+	if got := refreshes.Load(); got != 1 {
+		t.Fatalf("refreshes = %d, want 1", got)
+	}
+}
 
 func TestTransportRefreshOnceAcrossClientsAndPages(t *testing.T) {
 	refreshes, requests := 0, 0
