@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -150,79 +151,40 @@ func newFilesDownloadCourseCmd() *cobra.Command {
 }
 
 func newFilesUploadCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "upload",
-		Short: "Upload a file to a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
+	return newMutationCommand(&mutationCommandSpec{
+		use: "upload", short: "Upload a file to a course", json: true, dryRunUsage: "preview mutation without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("file", "file path to upload (required)", ""), stringFlag("folder", "target folder path (optional)", ""),
+		},
+		required: []string{"course", "file"},
+		prepare: func(cmd *cobra.Command, _ []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
 			filePath, _ := cmd.Flags().GetString("file")
-			if filePath == "" {
-				return fmt.Errorf("--file is required")
-			}
 			folder, _ := cmd.Flags().GetString("folder")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			path := fmt.Sprintf("/api/v1/courses/%s/files", courseID)
-
-			spec := MutationSpec{
-				Command:        "files.upload",
-				Level:          safety.LowRiskWrite,
-				Method:         "POST",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID},
+			return &MutationSpec{
+				Command: "files.upload", Level: safety.LowRiskWrite, Method: "POST",
+				Path: fmt.Sprintf("/api/v1/courses/%s/files", courseID), ResourceIDs: []string{courseID},
 				PayloadSummary: fmt.Sprintf("file=%s folder=%s", filePath, folder),
 				AuditBody:      fmt.Sprintf(`{"file":%q,"folder":%q}`, filepath.Base(filePath), folder),
-			}
-
-			dryRunShortCircuit, err := CheckAndPreview(cfg, cmd.OutOrStdout(), &spec)
-			if err != nil {
-				return err
-			}
-			if dryRunShortCircuit {
-				return nil
-			}
-
+			}, nil, nil
+		},
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, _ any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			filePath, _ := cmd.Flags().GetString("file")
 			content, err := os.ReadFile(filePath)
 			if err != nil {
-				return fmt.Errorf("read file %s: %w", filePath, err)
+				return nil, 0, fmt.Errorf("read file %s: %w", filePath, err)
 			}
-
-			client := newClientFromCfg(cfg)
-			fileID, err := canvas.UploadFile(cmd.Context(), client, courseID, filePath, content)
+			fileID, err := canvas.UploadFile(ctx, client, courseID, filePath, content)
 			if err != nil {
-				RecordAudit(cfg, &spec, 0, false)
-				return writeError(cmd.OutOrStdout(), cfg, fmt.Errorf("upload file: %w", err), "files.upload", jsonMode)
+				return nil, 0, fmt.Errorf("upload file: %w", err)
 			}
-
-			RecordAudit(cfg, &spec, 200, true)
-
-			result := map[string]string{
-				"id":   fileID,
-				"name": filepath.Base(filePath),
-			}
-			return writeOutput(cmd.OutOrStdout(), cfg, result, "files.upload", jsonMode, func(w io.Writer) error {
-				fmt.Fprintf(w, "Uploaded file %s (ID: %s)\n", filepath.Base(filePath), fileID)
-				return nil
-			})
+			return map[string]string{"id": fileID, "name": filepath.Base(filePath)}, 200, nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("file", "", "file path to upload (required)")
-	cmd.Flags().String("folder", "", "target folder path (optional)")
-	cmd.Flags().Bool("dry-run", false, "preview mutation without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		human: func(w io.Writer, data any, _ *cobra.Command, _ []string) error {
+			result, _ := data.(map[string]string)
+			fmt.Fprintf(w, "Uploaded file %s (ID: %s)\n", result["name"], result["id"])
+			return nil
+		},
+	})
 }

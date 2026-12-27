@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -858,6 +859,27 @@ func TestApiDelete_ErrorResponseRecordsAuditFailure(t *testing.T) {
 	}
 	if event.Success {
 		t.Error("expected audit success=false for failed request")
+	}
+}
+
+func BenchmarkApiGetPaginated(b *testing.B) {
+	srv := newNumberedPagesServer(b, "/api/v1/items", 4, 250)
+	defer srv.Close()
+	cfg := &config.ResolvedConfig{
+		BaseURL: srv.URL,
+		Token:   "test-token",
+		Profile: "default",
+	}
+	cmd := newApiGetCmd()
+	cmd.SetContext(WithConfig(context.Background(), cfg))
+	cmd.SetOut(io.Discard)
+	_ = cmd.Flags().Set("paginate", "true")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := cmd.RunE(cmd, []string{"/api/v1/items"}); err != nil {
+			b.Fatalf("api get --paginate failed: %v", err)
+		}
 	}
 }
 

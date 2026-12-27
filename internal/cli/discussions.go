@@ -148,69 +148,40 @@ func newDiscussionReplyCommand(toEntry bool) *cobra.Command {
 }
 
 func newDiscussionsCreateCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "create",
-		Short: "Create a discussion topic for a course",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
+	return newMutationCommand(&mutationCommandSpec{
+		use: "create", short: "Create a discussion topic for a course", dryRunUsage: "preview mutation without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("title", "discussion title (required)", ""), stringFlag("body-file", "path to file with discussion body (required)", ""),
+		},
+		required: []string{"course", "title", "body-file"},
+		prepare: func(cmd *cobra.Command, _ []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
 			title, _ := cmd.Flags().GetString("title")
-			if title == "" {
-				return fmt.Errorf("--title is required")
-			}
 			bodyFile, _ := cmd.Flags().GetString("body-file")
-			if bodyFile == "" {
-				return fmt.Errorf("--body-file is required")
-			}
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-
 			body, err := os.ReadFile(bodyFile)
 			if err != nil {
-				return fmt.Errorf("read body file: %w", err)
+				return nil, nil, fmt.Errorf("read body file: %w", err)
 			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics", courseID)
-
-			spec := MutationSpec{
-				Command:        "discussions.create",
-				Level:          safety.LowRiskWrite,
-				Method:         "POST",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID},
-				PayloadSummary: fmt.Sprintf("title=%q body=%s", title, truncateString(string(body), 120)),
-				AuditBody:      string(body),
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), false, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					topic, err := canvas.CreateDiscussion(ctx, client, courseID, title, string(body))
-					if err != nil {
-						return nil, 0, err
-					}
-					return &topic, 200, nil
-				},
-				func(w io.Writer, data any) error {
-					topic, _ := data.(*canvas.DiscussionTopic)
-					fmt.Fprintf(w, "Discussion created (ID: %s, title: %s)\n", topic.ID, topic.Title)
-					return nil
-				},
-			)
+			return &MutationSpec{
+				Command: "discussions.create", Level: safety.LowRiskWrite, Method: "POST",
+				Path: fmt.Sprintf("/api/v1/courses/%s/discussion_topics", courseID), ResourceIDs: []string{courseID},
+				PayloadSummary: fmt.Sprintf("title=%q body=%s", title, truncateString(string(body), 120)), AuditBody: string(body),
+			}, body, nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("title", "", "discussion title (required)")
-	cmd.Flags().String("body-file", "", "path to file with discussion body (required)")
-	cmd.Flags().Bool("dry-run", false, "preview mutation without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	return cmd
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, state any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			title, _ := cmd.Flags().GetString("title")
+			body, _ := state.([]byte)
+			topic, err := canvas.CreateDiscussion(ctx, client, courseID, title, string(body))
+			if err != nil {
+				return nil, 0, err
+			}
+			return &topic, 200, nil
+		},
+		human: func(w io.Writer, data any, _ *cobra.Command, _ []string) error {
+			topic, _ := data.(*canvas.DiscussionTopic)
+			fmt.Fprintf(w, "Discussion created (ID: %s, title: %s)\n", topic.ID, topic.Title)
+			return nil
+		},
+	})
 }
