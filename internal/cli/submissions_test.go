@@ -18,6 +18,7 @@ import (
 
 	"github.com/thedavidweng/canvas-cli/internal/canvas"
 	"github.com/thedavidweng/canvas-cli/internal/config"
+	"github.com/thedavidweng/canvas-cli/internal/safety"
 	"github.com/thedavidweng/canvas-cli/internal/testutil"
 )
 
@@ -970,6 +971,40 @@ func TestSubmissionsComment_ConfirmSendsPUT(t *testing.T) {
 	output := buf.String()
 	if !strings.Contains(output, "Comment added") {
 		t.Errorf("expected success message in output, got: %s", output)
+	}
+}
+
+func TestMutationRun_InputErrorJSONExit(t *testing.T) {
+	cfg := &config.ResolvedConfig{
+		BaseURL: "https://example.test",
+		Token:   "test-token",
+		Profile: "default",
+	}
+	spec := &MutationSpec{
+		Command: "files.upload",
+		Level:   safety.LowRiskWrite,
+		Method:  "POST",
+		Path:    "/api/v1/courses/1/files",
+		Confirm: true,
+	}
+
+	var buf bytes.Buffer
+	err := Run(context.Background(), cfg, &buf, true, spec, func(context.Context, *canvas.Client) (any, int, error) {
+		return nil, 0, &mutationInputError{err: fmt.Errorf("read file missing.txt: no such file")}
+	}, nil)
+	if err == nil {
+		t.Fatal("expected a nonzero-exit error after writing the JSON envelope")
+	}
+	ec, ok := err.(interface{ ExitCode() int })
+	if !ok || ec.ExitCode() == 0 {
+		t.Fatalf("expected nonzero ExitCode error, got %T %v", err, err)
+	}
+	var env map[string]any
+	if jsonErr := json.Unmarshal(buf.Bytes(), &env); jsonErr != nil {
+		t.Fatalf("expected error envelope, got %q: %v", buf.String(), jsonErr)
+	}
+	if env["ok"] != false {
+		t.Errorf("expected ok:false envelope, got %v", env["ok"])
 	}
 }
 

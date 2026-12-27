@@ -110,42 +110,57 @@ func newCoursesExportsCmd() *cobra.Command {
 	return cmd
 }
 
-func exportEpub(ctx context.Context, client *canvas.Client, w io.Writer, courseID, outPath string, noWait, jsonMode bool, cfg *config.ResolvedConfig) error {
-	fmt.Fprintf(w, "Starting ePub export for course %s...\n", courseID)
+type courseExportState struct {
+	data        any
+	id          string
+	progressURL string
+	exportType  string
+	attachment  *canvas.Attachment
+}
 
-	export, err := canvas.StartEpubExport(ctx, client, courseID)
+type courseExportFlow struct {
+	label        string
+	extension    string
+	start        func(context.Context, *canvas.Client, string) (courseExportState, error)
+	fetch        func(context.Context, *canvas.Client, string, string) (courseExportState, error)
+	renderNoWait func(io.Writer, courseExportState)
+}
+
+func runCourseExport(ctx context.Context, client *canvas.Client, w io.Writer, courseID, outPath string, noWait, jsonMode bool, cfg *config.ResolvedConfig, flow courseExportFlow) error {
+	fmt.Fprintf(w, "Starting %s export for course %s...\n", flow.label, courseID)
+
+	export, err := flow.start(ctx, client, courseID)
 	if err != nil {
 		return err
 	}
 
 	if noWait {
-		return writeOutput(w, cfg, export, "courses.export", jsonMode, func(w io.Writer) error {
-			fmt.Fprintf(w, "Export started (ID: %s)\n", export.ID)
-			fmt.Fprintf(w, "Poll progress at: %s\n", export.ProgressURL)
+		return writeOutput(w, cfg, export.data, "courses.export", jsonMode, func(w io.Writer) error {
+			flow.renderNoWait(w, export)
 			return nil
 		})
 	}
 
 	fmt.Fprintf(w, "Waiting for export to complete")
-	if err := waitForComplete(ctx, client, export.ProgressURL, w); err != nil {
+	if err := waitForComplete(ctx, client, export.progressURL, w); err != nil {
 		return err
 	}
 
-	export, err = canvas.GetEpubExport(ctx, client, courseID, export.ID)
+	export, err = flow.fetch(ctx, client, courseID, export.id)
 	if err != nil {
 		return err
 	}
 
-	if export.Attachment == nil || export.Attachment.URL == "" {
+	if export.attachment == nil || export.attachment.URL == "" {
 		return fmt.Errorf("export completed but no download URL available")
 	}
 
 	if outPath == "" {
-		outPath = fmt.Sprintf("course-%s.epub", courseID)
+		outPath = fmt.Sprintf("course-%s%s", courseID, flow.extension)
 	}
 
 	fmt.Fprintf(w, "\nDownloading to %s...\n", outPath)
-	if err := downloadToFile(ctx, client, export.Attachment.URL, outPath); err != nil {
+	if err := downloadToFile(ctx, client, export.attachment.URL, outPath); err != nil {
 		return err
 	}
 
@@ -153,57 +168,46 @@ func exportEpub(ctx context.Context, client *canvas.Client, w io.Writer, courseI
 	return nil
 }
 
+func exportEpub(ctx context.Context, client *canvas.Client, w io.Writer, courseID, outPath string, noWait, jsonMode bool, cfg *config.ResolvedConfig) error {
+	return runCourseExport(ctx, client, w, courseID, outPath, noWait, jsonMode, cfg, courseExportFlow{
+		label:     "ePub",
+		extension: ".epub",
+		start: func(ctx context.Context, client *canvas.Client, courseID string) (courseExportState, error) {
+			export, err := canvas.StartEpubExport(ctx, client, courseID)
+			return courseExportState{data: export, id: export.ID, progressURL: export.ProgressURL, attachment: export.Attachment}, err
+		},
+		fetch: func(ctx context.Context, client *canvas.Client, courseID, exportID string) (courseExportState, error) {
+			export, err := canvas.GetEpubExport(ctx, client, courseID, exportID)
+			return courseExportState{data: export, id: export.ID, progressURL: export.ProgressURL, attachment: export.Attachment}, err
+		},
+		renderNoWait: func(w io.Writer, export courseExportState) {
+			fmt.Fprintf(w, "Export started (ID: %s)\n", export.id)
+			fmt.Fprintf(w, "Poll progress at: %s\n", export.progressURL)
+		},
+	})
+}
+
 func exportContent(ctx context.Context, client *canvas.Client, w io.Writer, courseID, format, outPath string, noWait, jsonMode bool, cfg *config.ResolvedConfig) error {
-	fmt.Fprintf(w, "Starting %s export for course %s...\n", format, courseID)
-
-	export, err := canvas.StartContentExport(ctx, client, courseID, format)
-	if err != nil {
-		return err
-	}
-
-	if noWait {
-		return writeOutput(w, cfg, export, "courses.export", jsonMode, func(w io.Writer) error {
-			fmt.Fprintf(w, "Export started (ID: %s, type: %s)\n", export.ID, export.ExportType)
-			fmt.Fprintf(w, "Poll progress at: %s\n", export.ProgressURL)
-			return nil
-		})
-	}
-
-	fmt.Fprintf(w, "Waiting for export to complete")
-	if err := waitForComplete(ctx, client, export.ProgressURL, w); err != nil {
-		return err
-	}
-
-	export, err = canvas.GetContentExport(ctx, client, courseID, export.ID)
-	if err != nil {
-		return err
-	}
-
-	if export.Attachment == nil || export.Attachment.URL == "" {
-		return fmt.Errorf("export completed but no download URL available")
-	}
-
 	ext := ".zip"
-	switch format {
-	case "common_cartridge":
+	if format == "common_cartridge" {
 		ext = ".imscc"
-	case "qti":
-		ext = ".zip"
-	case "zip":
-		ext = ".zip"
 	}
-
-	if outPath == "" {
-		outPath = fmt.Sprintf("course-%s%s", courseID, ext)
-	}
-
-	fmt.Fprintf(w, "\nDownloading to %s...\n", outPath)
-	if err := downloadToFile(ctx, client, export.Attachment.URL, outPath); err != nil {
-		return err
-	}
-
-	fmt.Fprintf(w, "Done! Saved to %s\n", outPath)
-	return nil
+	return runCourseExport(ctx, client, w, courseID, outPath, noWait, jsonMode, cfg, courseExportFlow{
+		label:     format,
+		extension: ext,
+		start: func(ctx context.Context, client *canvas.Client, courseID string) (courseExportState, error) {
+			export, err := canvas.StartContentExport(ctx, client, courseID, format)
+			return courseExportState{data: export, id: export.ID, progressURL: export.ProgressURL, exportType: export.ExportType, attachment: export.Attachment}, err
+		},
+		fetch: func(ctx context.Context, client *canvas.Client, courseID, exportID string) (courseExportState, error) {
+			export, err := canvas.GetContentExport(ctx, client, courseID, exportID)
+			return courseExportState{data: export, id: export.ID, progressURL: export.ProgressURL, exportType: export.ExportType, attachment: export.Attachment}, err
+		},
+		renderNoWait: func(w io.Writer, export courseExportState) {
+			fmt.Fprintf(w, "Export started (ID: %s, type: %s)\n", export.id, export.exportType)
+			fmt.Fprintf(w, "Poll progress at: %s\n", export.progressURL)
+		},
+	})
 }
 
 func waitForComplete(ctx context.Context, client *canvas.Client, progressURL string, w io.Writer) error {

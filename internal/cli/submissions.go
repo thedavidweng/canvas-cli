@@ -205,74 +205,43 @@ func newSubmissionsDownloadCmd() *cobra.Command {
 }
 
 func newSubmissionsCommentCmd() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "comment",
-		Short: "Add a comment to a submission",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := GetConfig(cmd.Context())
-			if cfg == nil {
-				return fmt.Errorf("no config loaded")
-			}
-
+	return newMutationCommand(&mutationCommandSpec{
+		use: "comment", short: "Add a comment to a submission", json: true, dryRunUsage: "preview without sending", confirmUsage: "confirm write operation",
+		flags: []cliFlagSpec{
+			stringFlag("course", "course ID (required)", ""), stringFlag("assignment", "assignment ID (required)", ""),
+			stringFlag("user", "user ID (required)", ""), stringFlag("comment", "comment text (required)", ""),
+		},
+		required: []string{"course", "assignment", "user", "comment"},
+		prepare: func(cmd *cobra.Command, _ []string) (*MutationSpec, any, error) {
 			courseID, _ := cmd.Flags().GetString("course")
 			assignmentID, _ := cmd.Flags().GetString("assignment")
 			userID, _ := cmd.Flags().GetString("user")
 			comment, _ := cmd.Flags().GetString("comment")
-			dryRun, _ := cmd.Flags().GetBool("dry-run")
-			confirm, _ := cmd.Flags().GetBool("confirm")
-			jsonMode, _ := cmd.Flags().GetBool("json")
-
-			if courseID == "" {
-				return fmt.Errorf("--course is required")
-			}
-			if assignmentID == "" {
-				return fmt.Errorf("--assignment is required")
-			}
-			if userID == "" {
-				return fmt.Errorf("--user is required")
-			}
-			if comment == "" {
-				return fmt.Errorf("--comment is required")
-			}
-
-			path := fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID)
 			payload := fmt.Sprintf(`{"comment":{"text_comment":%q}}`, comment)
-
-			spec := MutationSpec{
-				Command:        "submissions.comment",
-				Level:          safety.HighRiskWrite,
-				Method:         "PUT",
-				Path:           path,
-				DryRun:         dryRun,
-				Confirm:        confirm,
-				ResourceIDs:    []string{courseID, assignmentID, userID},
-				PayloadSummary: payload,
-				AuditBody:      payload,
-			}
-
-			return Run(cmd.Context(), cfg, cmd.OutOrStdout(), jsonMode, &spec,
-				func(ctx context.Context, client *canvas.Client) (any, int, error) {
-					sub, err := canvas.AddComment(ctx, client, courseID, assignmentID, userID, comment)
-					if err != nil {
-						return nil, 0, err
-					}
-					return sub, 200, nil
-				},
-				func(w io.Writer, _ any) error {
-					fmt.Fprintf(w, "Comment added for user %s on assignment %s\n", userID, assignmentID)
-					return nil
-				},
-			)
+			return &MutationSpec{
+				Command: "submissions.comment", Level: safety.HighRiskWrite, Method: "PUT",
+				Path:        fmt.Sprintf("/api/v1/courses/%s/assignments/%s/submissions/%s", courseID, assignmentID, userID),
+				ResourceIDs: []string{courseID, assignmentID, userID}, PayloadSummary: payload, AuditBody: payload,
+			}, nil, nil
 		},
-	}
-	cmd.Flags().String("course", "", "course ID (required)")
-	cmd.Flags().String("assignment", "", "assignment ID (required)")
-	cmd.Flags().String("user", "", "user ID (required)")
-	cmd.Flags().String("comment", "", "comment text (required)")
-	cmd.Flags().Bool("dry-run", false, "preview without sending")
-	cmd.Flags().Bool("confirm", false, "confirm write operation")
-	cmd.Flags().Bool("json", false, "output JSON envelope")
-	return cmd
+		do: func(ctx context.Context, client *canvas.Client, cmd *cobra.Command, _ []string, _ any) (any, int, error) {
+			courseID, _ := cmd.Flags().GetString("course")
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			comment, _ := cmd.Flags().GetString("comment")
+			sub, err := canvas.AddComment(ctx, client, courseID, assignmentID, userID, comment)
+			if err != nil {
+				return nil, 0, err
+			}
+			return sub, 200, nil
+		},
+		human: func(w io.Writer, _ any, cmd *cobra.Command, _ []string) error {
+			assignmentID, _ := cmd.Flags().GetString("assignment")
+			userID, _ := cmd.Flags().GetString("user")
+			fmt.Fprintf(w, "Comment added for user %s on assignment %s\n", userID, assignmentID)
+			return nil
+		},
+	})
 }
 
 type submissionDownloadJob struct {

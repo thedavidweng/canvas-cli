@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -57,6 +58,21 @@ func RecordAudit(cfg *config.ResolvedConfig, spec *MutationSpec, responseStatus 
 	writeAuditWithResource(cfg, spec.Command, spec.Method, spec.Path, spec.AuditBody, false, responseStatus, success, spec.Resource)
 }
 
+type mutationInputError struct {
+	err error
+}
+
+func (e *mutationInputError) Error() string { return e.err.Error() }
+func (e *mutationInputError) Unwrap() error { return e.err }
+
+type emittedMutationError struct {
+	msg      string
+	exitCode int
+}
+
+func (e *emittedMutationError) Error() string { return e.msg }
+func (e *emittedMutationError) ExitCode() int { return e.exitCode }
+
 // Run executes a mutation through the full pipeline: safety check, dry-run
 // preview, canvas call, audit logging, and output. In JSON mode it writes the
 // success/error envelope; otherwise humanFn (if non-nil) renders the result.
@@ -73,7 +89,14 @@ func Run(ctx context.Context, cfg *config.ResolvedConfig, w io.Writer, jsonMode 
 	data, responseStatus, err := do(ctx, client)
 	if err != nil {
 		RecordAudit(cfg, spec, responseStatus, false)
-		return writeError(w, cfg, err, spec.Command, jsonMode)
+		if writeErr := writeError(w, cfg, err, spec.Command, jsonMode); writeErr != nil {
+			return writeErr
+		}
+		var inputErr *mutationInputError
+		if errors.As(err, &inputErr) {
+			return &emittedMutationError{msg: err.Error(), exitCode: output.CodeGenericError}
+		}
+		return nil
 	}
 
 	RecordAudit(cfg, spec, responseStatus, true)

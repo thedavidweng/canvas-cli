@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,9 +67,60 @@ type ExportResult struct {
 	ExportMeta       ExportMeta        `json:"_export_meta"`
 }
 
+func rawMessagesSize(items []json.RawMessage) int {
+	size := 2
+	if len(items) > 0 {
+		size += len(items) - 1
+	}
+	for _, item := range items {
+		size += len(item)
+	}
+	return size
+}
+
 // MarshalJSON copies already-compact section JSON verbatim, byte-identical to encoding/json.
 func (r *ExportResult) MarshalJSON() ([]byte, error) {
-	buf := make([]byte, 0, 4096)
+	metaBytes, err := json.Marshal(r.ExportMeta)
+	if err != nil {
+		return nil, err
+	}
+
+	capacity := 2 + len("_export_meta") + 3 + len(metaBytes)
+	fieldCount := 1
+	addSingle := func(name string, raw json.RawMessage) {
+		if len(raw) == 0 {
+			return
+		}
+		capacity += len(name) + 3 + len(raw)
+		fieldCount++
+	}
+	addList := func(name string, items []json.RawMessage) {
+		if len(items) == 0 {
+			return
+		}
+		capacity += len(name) + 3 + rawMessagesSize(items)
+		fieldCount++
+	}
+	addSingle("course", r.Course)
+	addList("tabs", r.Tabs)
+	addList("modules", r.Modules)
+	addList("assignments", r.Assignments)
+	addList("assignment_groups", r.AssignmentGroups)
+	addList("files", r.Files)
+	addList("folders", r.Folders)
+	addList("pages", r.Pages)
+	addList("announcements", r.Announcements)
+	addList("discussions", r.Discussions)
+	addList("quizzes", r.Quizzes)
+	addList("rubrics", r.Rubrics)
+	addList("enrollments", r.Enrollments)
+	addList("sections", r.Sections)
+	addList("calendar_events", r.CalendarEvents)
+	addList("submissions", r.Submissions)
+	addList("grades", r.Grades)
+	capacity += fieldCount - 1
+
+	buf := make([]byte, 0, capacity)
 	buf = append(buf, '{')
 	first := true
 
@@ -121,10 +173,6 @@ func (r *ExportResult) MarshalJSON() ([]byte, error) {
 	writeList("submissions", r.Submissions)
 	writeList("grades", r.Grades)
 
-	metaBytes, err := json.Marshal(r.ExportMeta)
-	if err != nil {
-		return nil, err
-	}
 	writeName("_export_meta")
 	buf = append(buf, metaBytes...)
 	buf = append(buf, '}')
@@ -149,10 +197,308 @@ func exportExitCode(result *ExportResult) int {
 	return 0
 }
 
-// sinceProbe is the narrow typed shape unmarshaled per item only when
-// --since is active. Any decode problem keeps the item (lenient filtering).
-type sinceProbe struct {
-	UpdatedAt string `json:"updated_at"`
+func scanJSONStringEnd(data []byte, start int) (int, error) {
+	if start >= len(data) || data[start] != '"' {
+		return 0, errNotJSONObject
+	}
+	for i := start + 1; i < len(data); {
+		idx := bytes.IndexByte(data[i:], '"')
+		if idx < 0 {
+			return 0, fmt.Errorf("unterminated string")
+		}
+		quote := i + idx
+		backslashes := 0
+		for j := quote - 1; j >= i && data[j] == '\\'; j-- {
+			backslashes++
+		}
+		i = quote + 1
+		if backslashes%2 == 0 {
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("unterminated string")
+}
+
+func rawJSONKeyEquals(raw []byte, want string) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	body := raw[1 : len(raw)-1]
+	if bytes.IndexByte(body, '\\') < 0 {
+		return len(body) == len(want) && string(body) == want
+	}
+	var key string
+	return json.Unmarshal(raw, &key) == nil && key == want
+}
+
+var errNotJSONObject = fmt.Errorf("expected JSON object")
+
+func scanTopLevelObject(data []byte, yield func(key, value []byte)) error {
+	i := 0
+	for i < len(data) && isJSONSpace(data[i]) {
+		i++
+	}
+	if i >= len(data) || data[i] != '{' {
+		return errNotJSONObject
+	}
+	i++
+	for {
+		for i < len(data) && isJSONSpace(data[i]) {
+			i++
+		}
+		if i >= len(data) {
+			return errNotJSONObject
+		}
+		if data[i] == '}' {
+			i++
+			for i < len(data) && isJSONSpace(data[i]) {
+				i++
+			}
+			if i != len(data) {
+				return errNotJSONObject
+			}
+			return nil
+		}
+		if data[i] != '"' {
+			return errNotJSONObject
+		}
+		keyEnd, err := scanJSONStringEnd(data, i)
+		if err != nil {
+			return err
+		}
+		key := data[i:keyEnd]
+		i = keyEnd
+		for i < len(data) && isJSONSpace(data[i]) {
+			i++
+		}
+		if i >= len(data) || data[i] != ':' {
+			return errNotJSONObject
+		}
+		i++
+		for i < len(data) && isJSONSpace(data[i]) {
+			i++
+		}
+		if i >= len(data) {
+			return errNotJSONObject
+		}
+		end, err := scanJSONValue(data, i)
+		if err != nil || end == i {
+			return errNotJSONObject
+		}
+		valueEnd := end
+		for valueEnd > i && isJSONSpace(data[valueEnd-1]) {
+			valueEnd--
+		}
+		yield(key, data[i:valueEnd])
+		i = end
+		for i < len(data) && isJSONSpace(data[i]) {
+			i++
+		}
+		if i >= len(data) {
+			return errNotJSONObject
+		}
+		switch data[i] {
+		case ',':
+			i++
+		case '}':
+			i++
+			for i < len(data) && isJSONSpace(data[i]) {
+				i++
+			}
+			if i != len(data) {
+				return errNotJSONObject
+			}
+			return nil
+		default:
+			return errNotJSONObject
+		}
+	}
+}
+
+func rawJSONKeyEqualsFold(raw []byte, want string) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	body := raw[1 : len(raw)-1]
+	if bytes.IndexByte(body, '\\') >= 0 {
+		var key string
+		return json.Unmarshal(raw, &key) == nil && strings.EqualFold(key, want)
+	}
+	if len(body) != len(want) {
+		return false
+	}
+	ascii := true
+	for i, c := range body {
+		if c >= 0x80 {
+			ascii = false
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		w := want[i]
+		if w >= 'A' && w <= 'Z' {
+			w += 'a' - 'A'
+		}
+		if c != w {
+			return false
+		}
+	}
+	if ascii {
+		return true
+	}
+	return strings.EqualFold(string(body), want)
+}
+
+func topLevelUpdatedAt(item json.RawMessage) (value json.RawMessage, typeError bool) {
+	if scanTopLevelObject(item, func(key, raw []byte) {
+		if !rawJSONKeyEqualsFold(key, "updated_at") {
+			return
+		}
+		if bytes.Equal(raw, []byte("null")) {
+			return
+		}
+		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+			value = raw
+			return
+		}
+		typeError = true
+	}) != nil {
+		return nil, false
+	}
+	return value, typeError
+}
+
+func parseDecimalDigits(raw []byte) (int, bool) {
+	value := 0
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		value = value*10 + int(c-'0')
+	}
+	return value, true
+}
+
+func daysInMonth(year, month int) int {
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return 31
+	case 4, 6, 9, 11:
+		return 30
+	}
+	if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+		return 29
+	}
+	return 28
+}
+
+func parseRFC3339Fast(raw []byte) (time.Time, bool) {
+	if len(raw) < 20 || raw[4] != '-' || raw[7] != '-' || raw[10] != 'T' || raw[13] != ':' || raw[16] != ':' {
+		return time.Time{}, false
+	}
+	year, ok := parseDecimalDigits(raw[0:4])
+	if !ok {
+		return time.Time{}, false
+	}
+	month, ok := parseDecimalDigits(raw[5:7])
+	if !ok {
+		return time.Time{}, false
+	}
+	day, ok := parseDecimalDigits(raw[8:10])
+	if !ok {
+		return time.Time{}, false
+	}
+	hour, ok := parseDecimalDigits(raw[11:13])
+	if !ok {
+		return time.Time{}, false
+	}
+	minute, ok := parseDecimalDigits(raw[14:16])
+	if !ok {
+		return time.Time{}, false
+	}
+	second, ok := parseDecimalDigits(raw[17:19])
+	if !ok {
+		return time.Time{}, false
+	}
+	if month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}, false
+	}
+
+	i := 19
+	nanosecond := 0
+	fractionDigits := 0
+	if i < len(raw) && raw[i] == '.' {
+		i++
+		firstDigit := i
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			if fractionDigits < 9 {
+				nanosecond = nanosecond*10 + int(raw[i]-'0')
+			}
+			fractionDigits++
+			i++
+		}
+		if i == firstDigit {
+			return time.Time{}, false
+		}
+		for fractionDigits < 9 {
+			nanosecond *= 10
+			fractionDigits++
+		}
+	}
+
+	loc := time.UTC
+	if i >= len(raw) {
+		return time.Time{}, false
+	}
+	switch raw[i] {
+	case 'Z':
+		i++
+	case '+', '-':
+		if i+6 != len(raw) || raw[i+3] != ':' {
+			return time.Time{}, false
+		}
+		zoneHour, ok := parseDecimalDigits(raw[i+1 : i+3])
+		if !ok {
+			return time.Time{}, false
+		}
+		zoneMinute, ok := parseDecimalDigits(raw[i+4 : i+6])
+		if !ok || zoneHour > 23 || zoneMinute > 59 {
+			return time.Time{}, false
+		}
+		offset := zoneHour*3600 + zoneMinute*60
+		if raw[i] == '-' {
+			offset = -offset
+		}
+		loc = time.FixedZone("", offset)
+		i += 6
+	default:
+		return time.Time{}, false
+	}
+	if i != len(raw) {
+		return time.Time{}, false
+	}
+	return time.Date(year, time.Month(month), day, hour, minute, second, nanosecond, loc), true
+}
+
+func parseUpdatedAt(raw json.RawMessage) (time.Time, bool) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return time.Time{}, false
+	}
+	body := raw[1 : len(raw)-1]
+	if bytes.IndexByte(body, '\\') >= 0 {
+		var encoded string
+		if json.Unmarshal(raw, &encoded) != nil {
+			return time.Time{}, false
+		}
+		parsed, err := time.Parse(time.RFC3339, encoded)
+		return parsed, err == nil
+	}
+	if parsed, ok := parseRFC3339Fast(body); ok {
+		return parsed, true
+	}
+	parsed, err := time.Parse(time.RFC3339, string(body))
+	return parsed, err == nil
 }
 
 func filterSince(items []json.RawMessage, since time.Time) []json.RawMessage {
@@ -161,13 +507,13 @@ func filterSince(items []json.RawMessage, since time.Time) []json.RawMessage {
 	}
 	var filtered []json.RawMessage
 	for _, item := range items {
-		var probe sinceProbe
-		if err := json.Unmarshal(item, &probe); err != nil {
+		rawUpdatedAt, typeError := topLevelUpdatedAt(item)
+		if typeError || len(rawUpdatedAt) == 0 {
 			filtered = append(filtered, item)
 			continue
 		}
-		t, err := time.Parse(time.RFC3339, probe.UpdatedAt)
-		if err != nil {
+		t, ok := parseUpdatedAt(rawUpdatedAt)
+		if !ok {
 			filtered = append(filtered, item)
 			continue
 		}
@@ -202,54 +548,116 @@ func isJSONSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+func scanJSONNumber(data []byte, start int) (int, error) {
+	i := start
+	if i < len(data) && data[i] == '-' {
+		i++
+	}
+	if i >= len(data) {
+		return 0, errNotJSONObject
+	}
+	switch {
+	case data[i] == '0':
+		i++
+	case data[i] >= '1' && data[i] <= '9':
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	default:
+		return 0, errNotJSONObject
+	}
+	if i < len(data) && data[i] == '.' {
+		i++
+		firstDigit := i
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+		if i == firstDigit {
+			return 0, errNotJSONObject
+		}
+	}
+	if i < len(data) && (data[i] == 'e' || data[i] == 'E') {
+		i++
+		if i < len(data) && (data[i] == '+' || data[i] == '-') {
+			i++
+		}
+		firstDigit := i
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+		if i == firstDigit {
+			return 0, errNotJSONObject
+		}
+	}
+	return i, nil
+}
+
+func scanJSONLiteral(data []byte, start int, literal string) (int, error) {
+	if len(data)-start < len(literal) || string(data[start:start+len(literal)]) != literal {
+		return 0, errNotJSONObject
+	}
+	return start + len(literal), nil
+}
+
 // scanJSONValue returns the index one past the JSON value starting at data[start].
 func scanJSONValue(data []byte, start int) (int, error) {
-	i := start
-	depth := 0
+	for start < len(data) && isJSONSpace(data[start]) {
+		start++
+	}
+	if start >= len(data) {
+		return 0, fmt.Errorf("unexpected end of JSON value")
+	}
+	switch c := data[start]; {
+	case c == '"':
+		return scanJSONStringEnd(data, start)
+	case c == 't':
+		return scanJSONLiteral(data, start, "true")
+	case c == 'f':
+		return scanJSONLiteral(data, start, "false")
+	case c == 'n':
+		return scanJSONLiteral(data, start, "null")
+	case c == '-' || (c >= '0' && c <= '9'):
+		return scanJSONNumber(data, start)
+	case c != '{' && c != '[':
+		return 0, errNotJSONObject
+	}
+
+	var fixedClosers [8]byte
+	closers := fixedClosers[:0]
+	if data[start] == '{' {
+		closers = append(closers, '}')
+	} else {
+		closers = append(closers, ']')
+	}
+	i := start + 1
 	for i < len(data) {
 		switch data[i] {
 		case '"':
-			i++
-			for {
-				idx := bytes.IndexByte(data[i:], '"')
-				if idx < 0 {
-					return 0, fmt.Errorf("unterminated string")
-				}
-				end := i + idx
-				backslashes := 0
-				for j := end - 1; j >= i && data[j] == '\\'; j-- {
-					backslashes++
-				}
-				i = end + 1
-				if backslashes%2 == 0 {
-					break
-				}
+			end, err := scanJSONStringEnd(data, i)
+			if err != nil {
+				return 0, err
 			}
-		case '{', '[':
-			depth++
+			i = end
+		case '{':
+			closers = append(closers, '}')
+			i++
+		case '[':
+			closers = append(closers, ']')
 			i++
 		case '}', ']':
-			if depth == 0 {
-				return i, nil
+			if len(closers) == 0 || data[i] != closers[len(closers)-1] {
+				return 0, errNotJSONObject
 			}
-			depth--
+			closers = closers[:len(closers)-1]
 			i++
-			if depth == 0 {
+			if len(closers) == 0 {
 				return i, nil
 			}
-		case ',', ' ', '\t', '\n', '\r':
-			if depth == 0 {
-				return i, nil
-			}
-			i++
 		default:
 			i++
 		}
 	}
-	if depth > 0 {
-		return 0, fmt.Errorf("unexpected end of JSON value")
-	}
-	return i, nil
+	return 0, fmt.Errorf("unexpected end of JSON value")
 }
 
 // splitRawJSONArray splits a JSON array body into its top-level elements as
@@ -304,6 +712,179 @@ func splitRawJSONArray(data []byte) ([]json.RawMessage, error) {
 	}
 }
 
+type rawPageResult struct {
+	items        []json.RawMessage
+	linkHeader   string
+	requestCount int
+	err          error
+}
+
+func fetchRawPage(ctx context.Context, client *canvas.Client, pageURL, path string, query url.Values, sem chan struct{}) rawPageResult {
+	if err := ctx.Err(); err != nil {
+		return rawPageResult{err: err}
+	}
+	if err := acquireSem(ctx, sem); err != nil {
+		return rawPageResult{err: err}
+	}
+
+	var resp *http.Response
+	var reqErr error
+	if pageURL != "" {
+		resp, reqErr = client.DoURL(ctx, "GET", pageURL, nil)
+	} else {
+		resp, reqErr = client.Do(ctx, "GET", path, query, nil)
+	}
+	if reqErr != nil {
+		releaseSem(sem)
+		return rawPageResult{requestCount: 1, err: reqErr}
+	}
+	statusCode := resp.StatusCode
+	linkHeader := resp.Header.Get("Link")
+	body, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	releaseSem(sem)
+
+	result := rawPageResult{linkHeader: linkHeader, requestCount: 1}
+	if statusCode >= 400 {
+		result.err = classifyStatusCode(statusCode)
+		return result
+	}
+	if readErr != nil {
+		result.err = fmt.Errorf("decode list response: %w", readErr)
+		return result
+	}
+	pageItems, decodeErr := splitRawJSONArray(body)
+	if decodeErr != nil {
+		result.err = fmt.Errorf("decode list response: %w", decodeErr)
+		return result
+	}
+	result.items = pageItems
+	return result
+}
+
+func numberedPageNumber(rawURL string) int {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return 0
+	}
+	page, err := strconv.Atoi(u.Query().Get("page"))
+	if err != nil || page < 1 {
+		return 0
+	}
+	return page
+}
+
+func numberedPaginationPlan(nextURL, lastURL string) (template *url.URL, absolute bool, startPage, lastPage int, ok bool) {
+	lastPage = numberedPageNumber(lastURL)
+	if lastPage == 0 {
+		return nil, false, 0, 0, false
+	}
+	u, err := url.Parse(nextURL)
+	if err != nil {
+		return nil, false, 0, 0, false
+	}
+	startPage = numberedPageNumber(nextURL)
+	if startPage != 2 || startPage > lastPage {
+		return nil, false, 0, 0, false
+	}
+	absolute = u.Scheme != "" && u.Host != ""
+	if !absolute && u.Path == "" {
+		return nil, false, 0, 0, false
+	}
+	return u, absolute, startPage, lastPage, true
+}
+
+func fetchNumberedRawPages(ctx context.Context, client *canvas.Client, nextURL, lastURL string, sem chan struct{}) (items []json.RawMessage, requestCount int, handled bool, err error) {
+	template, absolute, startPage, lastPage, ok := numberedPaginationPlan(nextURL, lastURL)
+	if !ok {
+		return nil, 0, false, nil
+	}
+	pageCount := lastPage - startPage + 1
+	workers := 4
+	if sem != nil {
+		workers = cap(sem)
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > pageCount {
+		workers = pageCount
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	chans := make([]chan rawPageResult, pageCount)
+	for i := range chans {
+		chans[i] = make(chan rawPageResult, 1)
+	}
+	jobs := make(chan int)
+	window := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for page := range jobs {
+				u := *template
+				q := u.Query()
+				q.Set("page", strconv.Itoa(page))
+				u.RawQuery = q.Encode()
+				var result rawPageResult
+				if absolute {
+					result = fetchRawPage(ctx, client, u.String(), "", nil, sem)
+				} else {
+					result = fetchRawPage(ctx, client, "", u.Path, u.Query(), sem)
+				}
+				select {
+				case chans[page-startPage] <- result:
+				case <-ctx.Done():
+				}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for page := startPage; page <= lastPage; page++ {
+			select {
+			case <-ctx.Done():
+				return
+			case window <- struct{}{}:
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- page:
+			}
+		}
+	}()
+
+	for i := 0; i < pageCount; i++ {
+		var result rawPageResult
+		select {
+		case <-ctx.Done():
+			return items, requestCount, true, ctx.Err()
+		case result = <-chans[i]:
+		}
+		requestCount += result.requestCount
+		if result.err != nil {
+			return items, requestCount, true, result.err
+		}
+		items = append(items, result.items...)
+		select {
+		case <-window:
+		default:
+		}
+	}
+	return items, requestCount, true, nil
+}
+
 // fetchListRaw fetches a paginated list endpoint; sem bounds in-flight requests when non-nil.
 // Items stream through as json.RawMessage: no per-item tree decode or re-marshal.
 func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query url.Values, pageSize int, sem chan struct{}) (items []json.RawMessage, requestCount int, err error) {
@@ -315,57 +896,43 @@ func fetchListRaw(ctx context.Context, client *canvas.Client, path string, query
 	}
 
 	var allItems []json.RawMessage
-	reqCount := 0
+	first := fetchRawPage(ctx, client, "", path, query, sem)
+	reqCount := first.requestCount
+	if first.err != nil {
+		return allItems, reqCount, first.err
+	}
+	allItems = append(allItems, first.items...)
+
 	nextURL := ""
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return allItems, reqCount, err
-		}
-		if err := acquireSem(ctx, sem); err != nil {
-			return allItems, reqCount, err
-		}
-
-		var resp *http.Response
-		var reqErr error
+	if first.linkHeader != "" {
+		links := canvas.ParseLinkHeader(first.linkHeader)
+		nextURL = links["next"]
 		if nextURL != "" {
-			resp, reqErr = client.DoURL(ctx, "GET", nextURL, nil)
-		} else {
-			resp, reqErr = client.Do(ctx, "GET", path, query, nil)
+			if lastURL := links["last"]; lastURL != "" {
+				numberedItems, numberedCount, handled, numberedErr := fetchNumberedRawPages(ctx, client, nextURL, lastURL, sem)
+				if handled {
+					reqCount += numberedCount
+					allItems = append(allItems, numberedItems...)
+					if numberedErr != nil {
+						return allItems, reqCount, numberedErr
+					}
+					return allItems, reqCount, nil
+				}
+			}
 		}
-		if reqErr != nil {
-			releaseSem(sem)
-			return allItems, reqCount + 1, reqErr
-		}
-		statusCode := resp.StatusCode
-		linkHeader := resp.Header.Get("Link")
-		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		releaseSem(sem)
-		reqCount++
+	}
 
-		if statusCode >= 400 {
-			return allItems, reqCount, classifyStatusCode(statusCode)
+	for nextURL != "" {
+		page := fetchRawPage(ctx, client, nextURL, "", nil, sem)
+		reqCount += page.requestCount
+		if page.err != nil {
+			return allItems, reqCount, page.err
 		}
-		if readErr != nil {
-			return allItems, reqCount, fmt.Errorf("decode list response: %w", readErr)
-		}
-		pageItems, decodeErr := splitRawJSONArray(body)
-		if decodeErr != nil {
-			return allItems, reqCount, fmt.Errorf("decode list response: %w", decodeErr)
-		}
-
-		allItems = append(allItems, pageItems...)
-
-		if linkHeader == "" {
+		allItems = append(allItems, page.items...)
+		if page.linkHeader == "" {
 			break
 		}
-		links := canvas.ParseLinkHeader(linkHeader)
-		next, ok := links["next"]
-		if !ok || next == "" {
-			break
-		}
-		nextURL = next
+		nextURL = canvas.ParseLinkHeader(page.linkHeader)["next"]
 	}
 
 	return allItems, reqCount, nil
@@ -380,18 +947,23 @@ func fetchSingleRaw(ctx context.Context, client *canvas.Client, path string, que
 		releaseSem(sem)
 		return nil, 1, err
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
+		resp.Body.Close()
 		releaseSem(sem)
 		return nil, 1, classifyStatusCode(resp.StatusCode)
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&item); err != nil {
-		releaseSem(sem)
-		return nil, 1, fmt.Errorf("decode response: %w", err)
-	}
+	body, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
 	releaseSem(sem)
+	if readErr != nil {
+		return nil, 1, fmt.Errorf("decode response: %w", readErr)
+	}
+	item = bytes.TrimSpace(body)
+	if !json.Valid(item) {
+		return nil, 1, fmt.Errorf("decode response: invalid JSON")
+	}
 	return item, 1, nil
 }
 
@@ -511,13 +1083,16 @@ var listSectionSpecs = []listSectionSpec{
 	},
 }
 
-func findSpec(name string) *listSectionSpec {
+var listSectionSpecByName = func() map[string]*listSectionSpec {
+	specs := make(map[string]*listSectionSpec, len(listSectionSpecs))
 	for i := range listSectionSpecs {
-		if listSectionSpecs[i].name == name {
-			return &listSectionSpecs[i]
-		}
+		specs[listSectionSpecs[i].name] = &listSectionSpecs[i]
 	}
-	return nil
+	return specs
+}()
+
+func findSpec(name string) *listSectionSpec {
+	return listSectionSpecByName[name]
 }
 
 func fetchListSection(ctx context.Context, client *canvas.Client, spec *listSectionSpec, courseID string, since time.Time, sem chan struct{}) (items []json.RawMessage, reqCount int, err error) {
@@ -759,17 +1334,60 @@ func moduleNeedsItems(probe moduleProbe) (moduleID int, ok bool) {
 	return int(idFloat), true
 }
 
+func appendRawMessageList(dst []byte, items []json.RawMessage) []byte {
+	if items == nil {
+		return append(dst, "null"...)
+	}
+	dst = append(dst, '[')
+	for i, item := range items {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, item...)
+	}
+	return append(dst, ']')
+}
+
 // injectModuleItems merges fetched item bytes into the module object.
 func injectModuleItems(module json.RawMessage, items []json.RawMessage) json.RawMessage {
-	var m map[string]any
-	if err := json.Unmarshal(module, &m); err != nil {
+	data := bytes.TrimSpace(module)
+	itemBytes := len("null")
+	if items != nil {
+		itemBytes = rawMessagesSize(items)
+	}
+	out := make([]byte, 0, len(data)+len(`"items":`)+itemBytes)
+	out = append(out, '{')
+	wroteField := false
+	wroteItems := false
+	if scanTopLevelObject(data, func(key, value []byte) {
+		isItems := rawJSONKeyEquals(key, "items")
+		if isItems && wroteItems {
+			return
+		}
+		if wroteField {
+			out = append(out, ',')
+		}
+		wroteField = true
+		if isItems {
+			out = append(out, `"items":`...)
+			out = appendRawMessageList(out, items)
+			wroteItems = true
+			return
+		}
+		out = append(out, key...)
+		out = append(out, ':')
+		out = append(out, value...)
+	}) != nil {
 		return module
 	}
-	m["items"] = items
-	out, err := json.Marshal(m)
-	if err != nil {
-		return module
+	if !wroteItems {
+		if wroteField {
+			out = append(out, ',')
+		}
+		out = append(out, `"items":`...)
+		out = appendRawMessageList(out, items)
 	}
+	out = append(out, '}')
 	return out
 }
 

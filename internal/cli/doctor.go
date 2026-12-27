@@ -40,9 +40,10 @@ func NewDoctorCmd() *cobra.Command {
 				}
 			}
 
+			configInfo, configErr := os.Stat(config.ConfigPath())
 			checks := []DoctorCheck{
-				checkConfigFile(),
-				checkConfigPermissions(),
+				checkConfigFile(configErr),
+				checkConfigPermissions(configInfo, configErr),
 				checkTokenPresent(cfg),
 				checkSessionCookie(cfg),
 				checkBaseURL(cfg),
@@ -90,9 +91,7 @@ func NewDoctorCmd() *cobra.Command {
 	return cmd
 }
 
-func checkConfigFile() DoctorCheck {
-	configPath := config.ConfigPath()
-	_, err := os.Stat(configPath)
+func checkConfigFile(err error) DoctorCheck {
 	if err != nil {
 		if os.IsNotExist(err) {
 			return DoctorCheck{
@@ -114,9 +113,7 @@ func checkConfigFile() DoctorCheck {
 	}
 }
 
-func checkConfigPermissions() DoctorCheck {
-	configPath := config.ConfigPath()
-	info, err := os.Stat(configPath)
+func checkConfigPermissions(info os.FileInfo, err error) DoctorCheck {
 	if err != nil {
 		return DoctorCheck{
 			Check:   "config_permissions",

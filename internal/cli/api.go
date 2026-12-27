@@ -110,10 +110,7 @@ func newApiGetCmd() *cobra.Command {
 				return err
 			}
 
-			var data any
-			if err := json.Unmarshal(bodyBytes, &data); err != nil {
-				data = string(bodyBytes)
-			}
+			data := rawJSONOrString(bodyBytes)
 
 			if jsonMode {
 				meta := canvas.Meta{
@@ -148,13 +145,24 @@ func newApiGetCmd() *cobra.Command {
 	return cmd
 }
 
+func rawJSONOrString(body []byte) any {
+	trimmed := bytes.TrimSpace(body)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if json.Valid(trimmed) {
+		return json.RawMessage(trimmed)
+	}
+	return string(body)
+}
+
 // handlePaginatedRequest handles paginated API requests.
 func handlePaginatedRequest(cmd *cobra.Command, client *canvas.Client, path string, query url.Values, pageSize, limit int, cfg *config.ResolvedConfig, jsonMode, rawMode bool) error {
 	if pageSize == 0 {
 		pageSize = 100
 	}
 
-	items, pagMeta, err := canvas.Paginate[any](cmd.Context(), client, path, query, limit, pageSize)
+	items, pagMeta, err := canvas.Paginate[json.RawMessage](cmd.Context(), client, path, query, limit, pageSize)
 	if err != nil {
 		return writeError(cmd.OutOrStdout(), cfg, fmt.Errorf("pagination failed: %w", err), "api.get", jsonMode)
 	}
@@ -331,10 +339,7 @@ func rawApiMutation(ctx context.Context, cfg *config.ResolvedConfig, w io.Writer
 		return fmt.Errorf("api error: %s (status %d)", errInfo.Message, resp.StatusCode)
 	}
 
-	var dataOut any
-	if err := json.Unmarshal(bodyBytes, &dataOut); err != nil {
-		dataOut = string(bodyBytes)
-	}
+	dataOut := rawJSONOrString(bodyBytes)
 
 	if jsonMode {
 		env := output.NewSuccess(dataOut, spec.Command, canvas.Meta{

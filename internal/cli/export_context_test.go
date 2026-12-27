@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func mustUnmarshalMap(t *testing.T, raw json.RawMessage) map[string]any {
 }
 
 // rawItems converts tree-shaped test fixtures into raw items.
-func rawItems(t *testing.T, items []any) []json.RawMessage {
+func rawItems(t testing.TB, items []any) []json.RawMessage {
 	t.Helper()
 	out := make([]json.RawMessage, len(items))
 	for i, item := range items {
@@ -628,6 +629,131 @@ func TestFilterSince_ExactBoundary(t *testing.T) {
 	}
 }
 
+func TestScanJSONValueValidation(t *testing.T) {
+	valid := []string{
+		`null`, `true`, `false`, `0`, `-0`, `12`, `-12.5e+3`, `"text"`, `"a\u1234"`,
+		`[]`, `{}`, `[1,true,null,{"x":[],"y":{}}]`, `{"a":1,"b":[2,3],"c":{"d":"e"}}`,
+	}
+	for _, input := range valid {
+		end, err := scanJSONValue([]byte(input), 0)
+		if err != nil || end != len(input) {
+			t.Errorf("scanJSONValue(%q) = end %d, err %v; want full valid value", input, end, err)
+		}
+	}
+
+	prefix := []byte(`{"a":"}"},tail`)
+	end, err := scanJSONValue(prefix, 0)
+	if err != nil || end != len(`{"a":"}"}`) {
+		t.Errorf("scanJSONValue prefix end = %d, err %v; want %d", end, err, len(`{"a":"}"}`))
+	}
+
+	invalid := []string{
+		`"`, `1.`, `1e`, `-`, `tru`, `abc`, `[1`, `[}]`, `{"a":[}]`,
+	}
+	for _, input := range invalid {
+		if end, err := scanJSONValue([]byte(input), 0); err == nil {
+			t.Errorf("scanJSONValue(%q) unexpectedly succeeded at %d", input, end)
+		}
+	}
+}
+
+func TestFilterSince_MalformedItemKept(t *testing.T) {
+	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
+	items := []json.RawMessage{
+		json.RawMessage(`{"updated_at":"2025-01-01T00:00:00Z","bad":abc}`),
+	}
+	result := filterSince(items, since)
+	if len(result) != 1 {
+		t.Errorf("expected malformed item to be kept leniently, got %d", len(result))
+	}
+}
+
+func TestFilterSince_TopLevelUpdatedAtOnly(t *testing.T) {
+	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
+	items := []json.RawMessage{
+		json.RawMessage(`{"updated_at":"2025-01-01T00:00:00Z","nested":{"updated_at":"2027-01-01T00:00:00Z"}}`),
+	}
+	result := filterSince(items, since)
+	if len(result) != 0 {
+		t.Errorf("expected nested updated_at not to keep an outdated top-level item, got %d", len(result))
+	}
+}
+
+func TestFilterSince_DuplicateAndEscapedKeys(t *testing.T) {
+	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
+	items := []json.RawMessage{
+		json.RawMessage(`{"updated_at":"2027-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z"}`),
+		json.RawMessage(`{"\u0075pdated_at":"2025-01-01T00:00:00Z"}`),
+	}
+	result := filterSince(items, since)
+	if len(result) != 0 {
+		t.Errorf("expected last duplicate and escaped updated_at keys to be honored, got %d", len(result))
+	}
+}
+
+func TestFilterSince_EncodingJSONKeySemantics(t *testing.T) {
+	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
+	items := []json.RawMessage{
+		json.RawMessage(`{"id":1,"updated_at":"2025-01-01T00:00:00Z","updated_at":null}`),
+		json.RawMessage(`{"id":2,"updated_at":1,"updated_at":"2025-01-01T00:00:00Z"}`),
+		json.RawMessage(`{"id":3,"UPDATED_AT":"2025-01-01T00:00:00Z"}`),
+		json.RawMessage(`{"id":4,"updated_at":null,"UPDATED_AT":"2027-01-01T00:00:00Z"}`),
+	}
+	result := filterSince(items, since)
+	if len(result) != 2 {
+		t.Fatalf("expected type-error and post-cutoff items to remain, got %d: %v", len(result), result)
+	}
+	if !bytes.Contains(result[0], []byte(`"id":2`)) || !bytes.Contains(result[1], []byte(`"id":4`)) {
+		t.Errorf("expected items 2 and 4 to remain, got %v", result)
+	}
+}
+
+func TestFilterSince_TimezoneOffsetsAndFractions(t *testing.T) {
+	since, _ := time.Parse(time.RFC3339, "2026-06-01T12:00:00Z")
+	items := []json.RawMessage{
+		json.RawMessage(`{"id":1,"updated_at":"2026-06-01T13:00:00+02:00"}`),
+		json.RawMessage(`{"id":2,"updated_at":"2026-06-01T11:59:59.999999999Z"}`),
+		json.RawMessage(`{"id":3,"updated_at":"2026-06-01T13:00:00+00:30"}`),
+	}
+	result := filterSince(items, since)
+	if len(result) != 1 {
+		t.Fatalf("expected only the post-boundary offset timestamp, got %d", len(result))
+	}
+	if !bytes.Contains(result[0], []byte(`"id":3`)) {
+		t.Errorf("expected item 3 to remain, got %s", result[0])
+	}
+}
+
+func TestInjectModuleItemsSplicesRawJSON(t *testing.T) {
+	module := json.RawMessage(`{"id":10,"score":1.0,"meta":{"nested":[true,{"x":"}"}]},"items":null,"name":"Week 1"}`)
+	items := []json.RawMessage{json.RawMessage(`{"id":100,"label":"raw"}`)}
+	got := injectModuleItems(module, items)
+	want := `{"id":10,"score":1.0,"meta":{"nested":[true,{"x":"}"}]},"items":[{"id":100,"label":"raw"}],"name":"Week 1"}`
+	if string(got) != want {
+		t.Errorf("unexpected spliced module:\n got %s\nwant %s", got, want)
+	}
+	if !json.Valid(got) {
+		t.Error("spliced module is not valid JSON")
+	}
+}
+
+func TestInjectModuleItemsAppendsItemsAndPreservesEscapedKeys(t *testing.T) {
+	module := json.RawMessage(`{"na\u006de":"Week","id":10}`)
+	got := injectModuleItems(module, []json.RawMessage{})
+	want := `{"na\u006de":"Week","id":10,"items":[]}`
+	if string(got) != want {
+		t.Errorf("unexpected spliced module: got %s, want %s", got, want)
+	}
+}
+
+func TestInjectModuleItemsInvalidObjectReturnsOriginal(t *testing.T) {
+	module := json.RawMessage(`{"id":`)
+	got := injectModuleItems(module, []json.RawMessage{json.RawMessage(`{"id":1}`)})
+	if string(got) != string(module) {
+		t.Errorf("expected invalid module to be returned unchanged, got %s", got)
+	}
+}
+
 // --- classifyError ---
 
 // --- classifyStatusCode ---
@@ -929,6 +1055,96 @@ func TestFetchListRaw_PaginationWithQuery(t *testing.T) {
 	}
 	if len(items) != 2 {
 		t.Errorf("expected 2 items, got %d", len(items))
+	}
+}
+
+func TestFetchListRaw_NumberedPaginationPreservesOrder(t *testing.T) {
+	srv := newNumberedPagesServer(t, "/api/v1/test", 5, 3)
+	defer srv.Close()
+
+	client := canvas.NewClient(srv.URL, "tok", "dev", 0, 0)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 3, make(chan struct{}, 2))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if reqCount != 5 {
+		t.Errorf("expected 5 requests, got %d", reqCount)
+	}
+	if len(items) != 15 {
+		t.Fatalf("expected 15 items, got %d", len(items))
+	}
+	for i, raw := range items {
+		var item struct {
+			ID int `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &item); err != nil {
+			t.Fatalf("item %d is invalid: %v", i, err)
+		}
+		if item.ID != i+1 {
+			t.Fatalf("expected item ID %d at index %d, got %d", i+1, i, item.ID)
+		}
+	}
+}
+
+func TestFetchListRaw_RelativeNumberedPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		if rawPage := r.URL.Query().Get("page"); rawPage != "" {
+			page, _ = strconv.Atoi(rawPage)
+		}
+		if page == 1 {
+			w.Header().Set("Link", `</api/v1/test?page=2>; rel="next", </api/v1/test?page=3>; rel="last"`)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `[{"id":%d}]`, page)
+	}))
+	defer srv.Close()
+
+	client := canvas.NewClient(srv.URL, "tok", "dev", 0, 0)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 1, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if reqCount != 3 || len(items) != 3 {
+		t.Errorf("expected 3 requests and 3 items, got %d requests and %d items", reqCount, len(items))
+	}
+}
+
+func TestFetchListRaw_NumberedPaginationStopsAtFirstOrderedError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		if rawPage := r.URL.Query().Get("page"); rawPage != "" {
+			page, _ = strconv.Atoi(rawPage)
+		}
+		if page == 1 {
+			base := "http://" + r.Host + "/api/v1/test"
+			w.Header().Set("Link", fmt.Sprintf(`<%s?page=2>; rel="next", <%s?page=4>; rel="last"`, base, base))
+		}
+		if page == 2 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if page == 3 {
+			http.Error(w, "server error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `[{"id":%d}]`, page)
+	}))
+	defer srv.Close()
+
+	client := canvas.NewClient(srv.URL, "tok", "dev", 0, 0)
+	items, reqCount, err := fetchListRaw(context.Background(), client, "/api/v1/test", nil, 1, make(chan struct{}, 2))
+	if err == nil {
+		t.Fatal("expected page 3 error, got nil")
+	}
+	if !strings.Contains(err.Error(), "status 500") {
+		t.Errorf("expected first ordered error to be status 500, got %v", err)
+	}
+	if len(items) != 2 {
+		t.Errorf("expected items before the ordered error, got %d", len(items))
+	}
+	if reqCount != 3 {
+		t.Errorf("expected only pages 1-3 to be consumed, got %d requests", reqCount)
 	}
 }
 
@@ -1811,6 +2027,152 @@ func setupBenchmarkMock(mock *testutil.MockCanvas, totalItems int) {
 			panic(err)
 		}
 		mock.On("GET", ep.path, 200, string(body))
+	}
+}
+
+func newNumberedPagesServer(tb testing.TB, path string, pageCount, itemsPerPage int) *httptest.Server {
+	tb.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		page := 1
+		if rawPage := r.URL.Query().Get("page"); rawPage != "" {
+			var err error
+			page, err = strconv.Atoi(rawPage)
+			if err != nil || page < 1 || page > pageCount {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		items := make([]map[string]any, itemsPerPage)
+		for i := range items {
+			id := (page-1)*itemsPerPage + i + 1
+			items[i] = map[string]any{
+				"id":          id,
+				"name":        fmt.Sprintf("Item %d", id),
+				"description": "A reasonably long description string to make each item non-trivial in size.",
+				"updated_at":  "2026-06-01T00:00:00Z",
+			}
+		}
+		links := make([]string, 0, 2)
+		base := "http://" + r.Host + path
+		if page < pageCount {
+			links = append(links, fmt.Sprintf(`<%s?page=%d>; rel="next"`, base, page+1))
+		}
+		links = append(links, fmt.Sprintf(`<%s?page=%d>; rel="last"`, base, pageCount))
+		w.Header().Set("Link", strings.Join(links, ","))
+		w.Header().Set("Content-Type", "application/json")
+		body, err := json.Marshal(items)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+}
+
+func benchmarkExportResult() *ExportResult {
+	makeItems := func(offset, count int) []json.RawMessage {
+		items := make([]json.RawMessage, count)
+		for i := range items {
+			id := offset + i + 1
+			items[i] = json.RawMessage(fmt.Sprintf(`{"id":%d,"name":"Item %d","title":"Title %d","description":"A reasonably long description string to make each item non-trivial in size.","updated_at":"2026-06-01T00:00:00Z","published":true,"position":%d}`, id, id, id, id))
+		}
+		return items
+	}
+	return &ExportResult{
+		Course:           json.RawMessage(`{"id":1,"name":"Bench Course","course_code":"BC101"}`),
+		Tabs:             makeItems(0, 250),
+		Modules:          makeItems(250, 250),
+		Assignments:      makeItems(500, 500),
+		AssignmentGroups: makeItems(1000, 250),
+		Files:            makeItems(1250, 500),
+		Folders:          makeItems(1750, 250),
+		Pages:            makeItems(2000, 500),
+		Announcements:    makeItems(2500, 250),
+		Discussions:      makeItems(2750, 250),
+		Quizzes:          makeItems(3000, 250),
+		Rubrics:          makeItems(3250, 250),
+		Enrollments:      makeItems(3500, 250),
+		Sections:         makeItems(3750, 250),
+		CalendarEvents:   makeItems(4000, 250),
+		Submissions:      makeItems(4250, 500),
+		Grades:           makeItems(4750, 250),
+		ExportMeta: ExportMeta{
+			GeneratedAt:       "2026-06-01T00:00:00Z",
+			CourseID:          "1",
+			SectionsRequested: []string{"course", "assignments"},
+			SectionsSucceeded: []string{"course", "assignments"},
+			RequestCount:      2,
+			DurationMS:        1,
+		},
+	}
+}
+
+func TestExportResultMarshalJSONExactCapacity(t *testing.T) {
+	result := benchmarkExportResult()
+	out, err := result.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON failed: %v", err)
+	}
+	if !json.Valid(out) {
+		t.Fatal("MarshalJSON returned invalid JSON")
+	}
+	if cap(out) != len(out) {
+		t.Errorf("expected exact output capacity, len=%d cap=%d", len(out), cap(out))
+	}
+}
+
+func BenchmarkExportContextMarshalJSON(b *testing.B) {
+	result := benchmarkExportResult()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := result.MarshalJSON()
+		if err != nil {
+			b.Fatalf("MarshalJSON failed: %v", err)
+		}
+		if len(out) == 0 {
+			b.Fatal("empty output")
+		}
+	}
+}
+
+func BenchmarkExportContextFilterSince(b *testing.B) {
+	items := benchmarkExportResult().Assignments
+	since, err := time.Parse(time.RFC3339, "2026-01-01T00:00:00Z")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		filtered := filterSince(items, since)
+		if len(filtered) != len(items) {
+			b.Fatalf("expected %d items, got %d", len(items), len(filtered))
+		}
+	}
+}
+
+func BenchmarkExportContextMultiPage(b *testing.B) {
+	srv := newNumberedPagesServer(b, "/api/v1/courses/1/assignments", 8, 125)
+	defer srv.Close()
+	client := canvas.NewClient(srv.URL, "test-token", "dev", 0, 0)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		result, err := ExportContext(context.Background(), client, "1", ExportContextOpts{
+			Include:     []string{"assignments"},
+			Concurrency: 4,
+		})
+		if err != nil {
+			b.Fatalf("ExportContext failed: %v", err)
+		}
+		if len(result.Assignments) != 1000 {
+			b.Fatalf("expected 1000 assignments, got %d", len(result.Assignments))
+		}
 	}
 }
 

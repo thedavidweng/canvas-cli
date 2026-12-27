@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,6 +219,35 @@ func TestApiGet_JSONMode(t *testing.T) {
 	}
 	if env.Data == nil {
 		t.Fatal("expected data in envelope")
+	}
+}
+
+func TestApiGet_JSONNullOmitsData(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	mock.On("GET", "/api/v1/null", 200, "null")
+
+	cfg := &config.ResolvedConfig{
+		BaseURL: mock.URL(),
+		Token:   "test-token",
+		Profile: "default",
+	}
+
+	var buf bytes.Buffer
+	cmd := newApiGetCmd()
+	cmd.SetContext(WithConfig(context.Background(), cfg))
+	cmd.SetOut(&buf)
+	_ = cmd.Flags().Set("json", "true")
+
+	if err := cmd.RunE(cmd, []string{"/api/v1/null"}); err != nil {
+		t.Fatalf("api get null failed: %v", err)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &env); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if _, ok := env["data"]; ok {
+		t.Errorf("expected data to be omitted for JSON null, got %s", buf.String())
 	}
 }
 
@@ -858,6 +888,27 @@ func TestApiDelete_ErrorResponseRecordsAuditFailure(t *testing.T) {
 	}
 	if event.Success {
 		t.Error("expected audit success=false for failed request")
+	}
+}
+
+func BenchmarkApiGetPaginated(b *testing.B) {
+	srv := newNumberedPagesServer(b, "/api/v1/items", 4, 250)
+	defer srv.Close()
+	cfg := &config.ResolvedConfig{
+		BaseURL: srv.URL,
+		Token:   "test-token",
+		Profile: "default",
+	}
+	cmd := newApiGetCmd()
+	cmd.SetContext(WithConfig(context.Background(), cfg))
+	cmd.SetOut(io.Discard)
+	_ = cmd.Flags().Set("paginate", "true")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := cmd.RunE(cmd, []string{"/api/v1/items"}); err != nil {
+			b.Fatalf("api get --paginate failed: %v", err)
+		}
 	}
 }
 

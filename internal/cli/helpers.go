@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -307,6 +308,7 @@ func newListCommand[T any](spec listCommandSpec[T]) *cobra.Command {
 					return spec.render(w, items)
 				}
 				if len(spec.headers) == 0 {
+					var buf bytes.Buffer
 					for _, item := range items {
 						values := make([]string, 0, len(spec.columns))
 						for _, col := range spec.columns {
@@ -314,15 +316,16 @@ func newListCommand[T any](spec listCommandSpec[T]) *cobra.Command {
 						}
 						for i, value := range values {
 							if i > 0 {
-								fmt.Fprint(w, "\t")
+								buf.WriteByte('\t')
 							}
-							fmt.Fprint(w, value)
+							buf.WriteString(value)
 						}
-						fmt.Fprintln(w)
+						buf.WriteByte('\n')
 					}
-					return nil
+					_, err := w.Write(buf.Bytes())
+					return err
 				}
-				tbl := output.Table{Headers: spec.headers}
+				tbl := output.Table{Headers: spec.headers, Rows: make([][]string, 0, len(items))}
 				for _, item := range items {
 					row := make([]string, 0, len(spec.columns))
 					for _, col := range spec.columns {
