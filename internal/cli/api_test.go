@@ -222,6 +222,35 @@ func TestApiGet_JSONMode(t *testing.T) {
 	}
 }
 
+func TestApiGet_JSONNullOmitsData(t *testing.T) {
+	mock := testutil.NewMockCanvas()
+	defer mock.Close()
+	mock.On("GET", "/api/v1/null", 200, "null")
+
+	cfg := &config.ResolvedConfig{
+		BaseURL: mock.URL(),
+		Token:   "test-token",
+		Profile: "default",
+	}
+
+	var buf bytes.Buffer
+	cmd := newApiGetCmd()
+	cmd.SetContext(WithConfig(context.Background(), cfg))
+	cmd.SetOut(&buf)
+	_ = cmd.Flags().Set("json", "true")
+
+	if err := cmd.RunE(cmd, []string{"/api/v1/null"}); err != nil {
+		t.Fatalf("api get null failed: %v", err)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &env); err != nil {
+		t.Fatalf("failed to parse JSON: %v", err)
+	}
+	if _, ok := env["data"]; ok {
+		t.Errorf("expected data to be omitted for JSON null, got %s", buf.String())
+	}
+}
+
 func TestApiGet_RequiresPath(t *testing.T) {
 	mock := testutil.NewMockCanvas()
 	defer mock.Close()

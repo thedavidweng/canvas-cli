@@ -147,6 +147,9 @@ func newApiGetCmd() *cobra.Command {
 
 func rawJSONOrString(body []byte) any {
 	trimmed := bytes.TrimSpace(body)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
 	if json.Valid(trimmed) {
 		return json.RawMessage(trimmed)
 	}
