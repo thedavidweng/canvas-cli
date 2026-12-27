@@ -1,43 +1,34 @@
 package canvas
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/url"
 )
 
+type discussionMessagePayload struct {
+	Message string `json:"message"`
+}
+
+type createDiscussionPayload struct {
+	Title   string `json:"title"`
+	Message string `json:"message"`
+}
+
 // ListDiscussions returns all discussion topics for a course.
 func ListDiscussions(ctx context.Context, client *Client, courseID string, query url.Values) ([]DiscussionTopic, PaginationMeta, error) {
-	if query == nil {
-		query = url.Values{}
-	}
-
-	var discussions []DiscussionTopic
-	meta, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/discussion_topics", courseID),
-		Query:      query,
-		Paginate:   true,
-		PageSize:   100,
-		DecodeInto: &discussions,
-	})
+	path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics", courseID)
+	discussions, meta, err := List[DiscussionTopic](ctx, client, path, query, 100)
 	if err != nil {
-		return nil, meta.Pagination, fmt.Errorf("list discussions for course %s: %w", courseID, err)
+		return nil, meta, fmt.Errorf("list discussions for course %s: %w", courseID, err)
 	}
 
-	return discussions, meta.Pagination, nil
+	return discussions, meta, nil
 }
 
 // GetDiscussion returns a single discussion topic by ID.
 func GetDiscussion(ctx context.Context, client *Client, courseID, discussionID string) (DiscussionTopic, error) {
-	var topic DiscussionTopic
-	_, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s", courseID, discussionID),
-		DecodeInto: &topic,
-	})
+	topic, err := Get[DiscussionTopic](ctx, client, fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s", courseID, discussionID))
 	if err != nil {
 		return topic, fmt.Errorf("get discussion %s in course %s: %w", discussionID, courseID, err)
 	}
@@ -47,44 +38,20 @@ func GetDiscussion(ctx context.Context, client *Client, courseID, discussionID s
 
 // ListDiscussionEntries returns all entries (replies) for a discussion topic.
 func ListDiscussionEntries(ctx context.Context, client *Client, courseID, discussionID string, query url.Values) ([]DiscussionEntry, PaginationMeta, error) {
-	if query == nil {
-		query = url.Values{}
-	}
-
-	var entries []DiscussionEntry
-	meta, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries", courseID, discussionID),
-		Query:      query,
-		Paginate:   true,
-		PageSize:   100,
-		DecodeInto: &entries,
-	})
+	path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries", courseID, discussionID)
+	entries, meta, err := List[DiscussionEntry](ctx, client, path, query, 100)
 	if err != nil {
-		return nil, meta.Pagination, fmt.Errorf("list entries for discussion %s in course %s: %w", discussionID, courseID, err)
+		return nil, meta, fmt.Errorf("list entries for discussion %s in course %s: %w", discussionID, courseID, err)
 	}
 
-	return entries, meta.Pagination, nil
+	return entries, meta, nil
 }
 
 // ReplyToDiscussion posts a new top-level entry to a discussion topic.
 func ReplyToDiscussion(ctx context.Context, client *Client, courseID, discussionID, message string) (DiscussionEntry, error) {
 	var entry DiscussionEntry
-
-	body, err := json.Marshal(map[string]string{"message": message})
-	if err != nil {
-		return entry, fmt.Errorf("marshal reply request: %w", err)
-	}
-
-	_, err = Request(ctx, client, &RequestOptions{
-		Method:    "POST",
-		PathOrURL: fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries", courseID, discussionID),
-		Body:      bytes.NewReader(body),
-		Headers: map[string][]string{
-			"Content-Type": {"application/json"},
-		},
-		DecodeInto: &entry,
-	})
+	path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries", courseID, discussionID)
+	err := postJSON(ctx, client, path, discussionMessagePayload{Message: message}, &entry)
 	if err != nil {
 		return entry, fmt.Errorf("reply to discussion %s in course %s: %w", discussionID, courseID, err)
 	}
@@ -95,20 +62,8 @@ func ReplyToDiscussion(ctx context.Context, client *Client, courseID, discussion
 // CreateDiscussion creates a new discussion topic for a course.
 func CreateDiscussion(ctx context.Context, client *Client, courseID, title, message string) (DiscussionTopic, error) {
 	var topic DiscussionTopic
-	payload := map[string]any{
-		"title":   title,
-		"message": message,
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return topic, fmt.Errorf("marshal discussion request: %w", err)
-	}
-	_, err = Request(ctx, client, &RequestOptions{
-		Method:     "POST",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/discussion_topics", courseID),
-		Body:       bytes.NewReader(body),
-		DecodeInto: &topic,
-	})
+	path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics", courseID)
+	err := postJSON(ctx, client, path, createDiscussionPayload{Title: title, Message: message}, &topic)
 	if err != nil {
 		return topic, fmt.Errorf("create discussion in course %s: %w", courseID, err)
 	}
@@ -118,21 +73,8 @@ func CreateDiscussion(ctx context.Context, client *Client, courseID, title, mess
 // ReplyToEntry posts a reply to an existing discussion entry.
 func ReplyToEntry(ctx context.Context, client *Client, courseID, discussionID, entryID, message string) (DiscussionEntry, error) {
 	var entry DiscussionEntry
-
-	body, err := json.Marshal(map[string]string{"message": message})
-	if err != nil {
-		return entry, fmt.Errorf("marshal reply request: %w", err)
-	}
-
-	_, err = Request(ctx, client, &RequestOptions{
-		Method:    "POST",
-		PathOrURL: fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries/%s/replies", courseID, discussionID, entryID),
-		Body:      bytes.NewReader(body),
-		Headers: map[string][]string{
-			"Content-Type": {"application/json"},
-		},
-		DecodeInto: &entry,
-	})
+	path := fmt.Sprintf("/api/v1/courses/%s/discussion_topics/%s/entries/%s/replies", courseID, discussionID, entryID)
+	err := postJSON(ctx, client, path, discussionMessagePayload{Message: message}, &entry)
 	if err != nil {
 		return entry, fmt.Errorf("reply to entry %s in discussion %s in course %s: %w", entryID, discussionID, courseID, err)
 	}

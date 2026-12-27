@@ -47,18 +47,20 @@ func BenchmarkCaptureRateMeta(b *testing.B) {
 	}
 }
 
-func BenchmarkPaginateInto(b *testing.B) {
-	type item struct {
-		ID            int    `json:"id"`
-		Name          string `json:"name"`
-		Email         string `json:"email"`
-		WorkflowState string `json:"workflow_state"`
-	}
+type benchmarkItem struct {
+	ID            int    `json:"id"`
+	Name          string `json:"name"`
+	Email         string `json:"email"`
+	WorkflowState string `json:"workflow_state"`
+}
 
+func benchmarkItemsPayload() []byte {
 	payload := bytes.Repeat([]byte(`{"id":123,"name":"Introduction to Canvas","email":"canvas@example.com","workflow_state":"available"},`), 999)
 	payload = append([]byte{'['}, payload...)
-	payload = append(payload, []byte(`{"id":123,"name":"Introduction to Canvas","email":"canvas@example.com","workflow_state":"available"}]`)...)
+	return append(payload, []byte(`{"id":123,"name":"Introduction to Canvas","email":"canvas@example.com","workflow_state":"available"}]`)...)
+}
 
+func benchmarkSinglePageClient(payload []byte) *Client {
 	client := NewClient("https://canvas.example.com", "tok", "bench", time.Minute, 0)
 	client.SetHTTPClient(&http.Client{Transport: benchmarkRoundTripper(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -68,12 +70,47 @@ func BenchmarkPaginateInto(b *testing.B) {
 			Request:    req,
 		}, nil
 	})})
+	return client
+}
+
+func BenchmarkPaginateInto(b *testing.B) {
+	client := benchmarkSinglePageClient(benchmarkItemsPayload())
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		var items []item
+		var items []benchmarkItem
 		if _, err := paginateInto(context.Background(), client, "/api/v1/courses", nil, 0, 100, &items); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkListTyped(b *testing.B) {
+	client := benchmarkSinglePageClient(benchmarkItemsPayload())
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		items, _, err := List[benchmarkItem](context.Background(), client, "/api/v1/courses", nil, 100)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(items) != 1000 {
+			b.Fatalf("len(items) = %d, want 1000", len(items))
+		}
+	}
+}
+
+func BenchmarkIsCookieSessionExpired(b *testing.B) {
+	body := bytes.Repeat([]byte("session validation failed "), 40)
+	resp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header:     make(http.Header),
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !IsCookieSessionExpired(resp, body, "https://canvas.example.com") {
+			b.Fatal("expected session expiry")
 		}
 	}
 }

@@ -171,6 +171,30 @@ func TestDoURLWithHeaders_DifferentHost_NoAuth(t *testing.T) {
 	}
 }
 
+func TestDoURLWithHeaders_DifferentPort_NoAuth(t *testing.T) {
+	var gotAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	base := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer base.Close()
+
+	c := NewClient(base.URL, "token", "0.1.0", 5*time.Second, 0)
+	resp, err := c.DoURLWithHeaders(context.Background(), http.MethodGet, target.URL+"/api/v1/test", nil, nil)
+	if err != nil {
+		t.Fatalf("DoURLWithHeaders() error: %v", err)
+	}
+	resp.Body.Close()
+
+	if gotAuth != "" {
+		t.Errorf("Authorization = %q, want empty (different port)", gotAuth)
+	}
+}
+
 func TestDoURLWithHeaders_CookieAuth_CSRFUnsafeMethods(t *testing.T) {
 	var gotCSRF string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

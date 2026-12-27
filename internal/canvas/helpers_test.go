@@ -106,6 +106,30 @@ func TestListPassesQueryParams(t *testing.T) {
 	}
 }
 
+func TestListDefaultsPageSize(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]Course{})
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	_, meta, err := List[Course](context.Background(), c, "/api/v1/courses", nil, 0)
+	if err != nil {
+		t.Fatalf("List[Course]() error: %v", err)
+	}
+
+	parsed, _ := url.ParseQuery(gotQuery)
+	if parsed.Get("per_page") != "100" {
+		t.Errorf("per_page = %q, want %q", parsed.Get("per_page"), "100")
+	}
+	if meta.PageSize != 100 {
+		t.Errorf("meta.PageSize = %d, want 100", meta.PageSize)
+	}
+}
+
 func TestListReturnsEmptySliceForEmptyResponse(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

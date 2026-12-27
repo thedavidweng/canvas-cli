@@ -17,6 +17,7 @@ type Client struct {
 	httpClient       *http.Client
 	cookieHTTPClient *http.Client
 	baseURL          string
+	baseHost         string
 	token            string
 	cookie           string
 	csrfToken        string
@@ -33,11 +34,16 @@ func NewClient(baseURL, token, version string, timeout time.Duration, retries in
 	if retries < 0 {
 		retries = 0
 	}
+	baseHost := ""
+	if parsed, err := url.Parse(trimmed); err == nil {
+		baseHost = strings.ToLower(parsed.Host)
+	}
 	transport := newCanvasTransport()
 	hc := &http.Client{Transport: transport, Timeout: timeout}
 	c := &Client{
 		httpClient: hc,
 		baseURL:    trimmed,
+		baseHost:   baseHost,
 		token:      token,
 		userAgent:  "canvas-cli/" + version + " (+https://github.com/thedavidweng/canvas-cli)",
 		version:    version,
@@ -189,7 +195,7 @@ func (c *Client) DoURLWithHeaders(ctx context.Context, method, absoluteURL strin
 	}
 
 	// Only send auth headers to the same host as the configured base URL.
-	sendAuth := urlHostMatches(c.baseURL, absoluteURL)
+	sendAuth := c.hostMatches(req.URL)
 	if err := c.applyAuth(req, method, sendAuth); err != nil {
 		return nil, err
 	}
@@ -303,15 +309,10 @@ func isUnsafeMethod(method string) bool {
 	}
 }
 
-// urlHostMatches returns true if two absolute URLs share the same host.
-func urlHostMatches(a, b string) bool {
-	ua, err := url.Parse(a)
-	if err != nil {
-		return false
-	}
-	ub, err := url.Parse(b)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(ua.Hostname(), ub.Hostname())
+func (c *Client) hostMatches(u *url.URL) bool {
+	return parsedHostMatches(c.baseHost, u)
+}
+
+func parsedHostMatches(baseHost string, u *url.URL) bool {
+	return baseHost != "" && u != nil && u.Host != "" && strings.EqualFold(baseHost, u.Host)
 }
