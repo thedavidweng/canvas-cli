@@ -24,6 +24,13 @@ type Tokens struct {
 	ExpiresIn    int64  `json:"expires_in"`
 }
 
+var defaultOAuthHTTPClient = &http.Client{
+	Timeout: 30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func (c Client) String() string { return "OAuth client (credentials redacted)" }
 func (t Tokens) String() string { return "OAuth tokens (redacted)" }
 
@@ -66,8 +73,7 @@ func (c Client) request(ctx context.Context, form url.Values) (Tokens, error) {
 		return Tokens{}, fmt.Errorf("could not construct OAuth token request")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	resp, err := defaultOAuthHTTPClient.Do(req)
 	if err != nil {
 		return Tokens{}, fmt.Errorf("OAuth token request failed (network, cancellation or timeout)")
 	}
