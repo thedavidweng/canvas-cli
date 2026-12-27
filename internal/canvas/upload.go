@@ -86,14 +86,8 @@ func UploadFile(ctx context.Context, client *Client, courseID, filePath string, 
 
 	if parsedURL.Scheme != "" && parsedURL.Host != "" {
 		// DoURL only sends auth headers to same-host URLs automatically.
-		// Use DoURL for same-host (handles CSRF, redirect classification);
-		canvasHost := ""
-		if parsed, pErr := url.Parse(client.baseURL); pErr == nil {
-			canvasHost = parsed.Host
-		}
-
 		var uploadResp *http.Response
-		if parsedURL.Host == canvasHost {
+		if client.hostMatches(parsedURL) {
 			// Same-host: use DoURLWithHeaders which handles auth, CSRF, and redirects.
 			uploadHeaders := http.Header{"Content-Type": {writer.FormDataContentType()}}
 			uploadResp, err = client.DoURLWithHeaders(ctx, "POST", init.UploadURL, &buf, uploadHeaders)

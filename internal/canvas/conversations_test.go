@@ -321,6 +321,19 @@ func TestConversationArchive(t *testing.T) {
 	}
 }
 
+func TestConversationArchiveIgnoresResponseBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`not-json`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
+	if err := ArchiveConversation(context.Background(), c, "1001"); err != nil {
+		t.Fatalf("ArchiveConversation() error: %v", err)
+	}
+}
+
 func TestListConversationsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

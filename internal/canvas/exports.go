@@ -64,12 +64,7 @@ func StartEpubExport(ctx context.Context, client *Client, courseID string) (Epub
 
 // GetEpubExport returns the status of an ePub export.
 func GetEpubExport(ctx context.Context, client *Client, courseID, exportID string) (EpubExport, error) {
-	var export EpubExport
-	_, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/epub_exports/%s", courseID, exportID),
-		DecodeInto: &export,
-	})
+	export, err := Get[EpubExport](ctx, client, fmt.Sprintf("/api/v1/courses/%s/epub_exports/%s", courseID, exportID))
 	if err != nil {
 		return export, fmt.Errorf("get epub export %s: %w", exportID, err)
 	}
@@ -78,18 +73,11 @@ func GetEpubExport(ctx context.Context, client *Client, courseID, exportID strin
 
 // ListEpubExports returns all courses with their latest ePub export status.
 func ListEpubExports(ctx context.Context, client *Client) ([]CourseEpubExport, PaginationMeta, error) {
-	var exports []CourseEpubExport
-	meta, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  "/api/v1/epub_exports",
-		Paginate:   true,
-		PageSize:   100,
-		DecodeInto: &exports,
-	})
+	exports, meta, err := List[CourseEpubExport](ctx, client, "/api/v1/epub_exports", nil, 100)
 	if err != nil {
-		return nil, meta.Pagination, fmt.Errorf("list epub exports: %w", err)
+		return nil, meta, fmt.Errorf("list epub exports: %w", err)
 	}
-	return exports, meta.Pagination, nil
+	return exports, meta, nil
 }
 
 // StartContentExport creates a new content export for a course.
@@ -114,12 +102,7 @@ func StartContentExport(ctx context.Context, client *Client, courseID, exportTyp
 
 // GetContentExport returns the status of a content export.
 func GetContentExport(ctx context.Context, client *Client, courseID, exportID string) (ContentExport, error) {
-	var export ContentExport
-	_, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/content_exports/%s", courseID, exportID),
-		DecodeInto: &export,
-	})
+	export, err := Get[ContentExport](ctx, client, fmt.Sprintf("/api/v1/courses/%s/content_exports/%s", courseID, exportID))
 	if err != nil {
 		return export, fmt.Errorf("get content export %s: %w", exportID, err)
 	}
@@ -128,18 +111,11 @@ func GetContentExport(ctx context.Context, client *Client, courseID, exportID st
 
 // ListContentExports returns all content exports for a course.
 func ListContentExports(ctx context.Context, client *Client, courseID string) ([]ContentExport, PaginationMeta, error) {
-	var exports []ContentExport
-	meta, err := Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  fmt.Sprintf("/api/v1/courses/%s/content_exports", courseID),
-		Paginate:   true,
-		PageSize:   100,
-		DecodeInto: &exports,
-	})
+	exports, meta, err := List[ContentExport](ctx, client, fmt.Sprintf("/api/v1/courses/%s/content_exports", courseID), nil, 100)
 	if err != nil {
-		return nil, meta.Pagination, fmt.Errorf("list content exports for course %s: %w", courseID, err)
+		return nil, meta, fmt.Errorf("list content exports for course %s: %w", courseID, err)
 	}
-	return exports, meta.Pagination, nil
+	return exports, meta, nil
 }
 
 // GetProgress returns the status of a progress operation.
@@ -149,11 +125,7 @@ func GetProgress(ctx context.Context, client *Client, progressURL string) (Progr
 	if err != nil {
 		return progress, fmt.Errorf("parse progress URL: %w", err)
 	}
-	_, err = Request(ctx, client, &RequestOptions{
-		Method:     "GET",
-		PathOrURL:  parsed.Path,
-		DecodeInto: &progress,
-	})
+	progress, err = Get[Progress](ctx, client, parsed.Path)
 	if err != nil {
 		return progress, fmt.Errorf("get progress: %w", err)
 	}

@@ -129,13 +129,12 @@ func IsCookieSessionExpired(resp *http.Response, bodyBytes []byte, baseURL strin
 		return false
 	}
 
-	bodyLower := strings.ToLower(string(bodyBytes))
-
 	if resp.StatusCode == 401 {
 		return true
 	}
 
 	if resp.StatusCode == 403 {
+		bodyLower := strings.ToLower(string(bodyBytes))
 		if strings.Contains(bodyLower, "csrf") ||
 			strings.Contains(bodyLower, "session") ||
 			strings.Contains(bodyLower, "authenticity") {
@@ -166,6 +165,7 @@ func IsCookieSessionExpired(resp *http.Response, bodyBytes []byte, baseURL strin
 	}
 
 	if resp.StatusCode == 422 {
+		bodyLower := strings.ToLower(string(bodyBytes))
 		if strings.Contains(bodyLower, "authenticity token") || strings.Contains(bodyLower, "csrf") {
 			return true
 		}
@@ -177,14 +177,14 @@ func IsCookieSessionExpired(resp *http.Response, bodyBytes []byte, baseURL strin
 // hostMatches returns true if the host portions of two URLs match.
 func hostMatches(baseURL, locationURL string) bool {
 	base, err := url.Parse(baseURL)
-	if err != nil || base.Host == "" {
+	if err != nil {
 		return false
 	}
 	loc, err := url.Parse(locationURL)
-	if err != nil || loc.Host == "" {
+	if err != nil {
 		return false
 	}
-	return strings.EqualFold(base.Host, loc.Host)
+	return newHostKey(base).matches(loc)
 }
 
 // hasAuthPathPrefix returns true if the URL path starts with a common

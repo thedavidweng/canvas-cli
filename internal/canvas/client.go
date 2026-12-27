@@ -17,6 +17,7 @@ type Client struct {
 	httpClient       *http.Client
 	cookieHTTPClient *http.Client
 	baseURL          string
+	baseHost         hostKey
 	token            string
 	cookie           string
 	csrfToken        string
@@ -33,11 +34,16 @@ func NewClient(baseURL, token, version string, timeout time.Duration, retries in
 	if retries < 0 {
 		retries = 0
 	}
+	var baseHost hostKey
+	if parsed, err := url.Parse(trimmed); err == nil {
+		baseHost = newHostKey(parsed)
+	}
 	transport := newCanvasTransport()
 	hc := &http.Client{Transport: transport, Timeout: timeout}
 	c := &Client{
 		httpClient: hc,
 		baseURL:    trimmed,
+		baseHost:   baseHost,
 		token:      token,
 		userAgent:  "canvas-cli/" + version + " (+https://github.com/thedavidweng/canvas-cli)",
 		version:    version,
@@ -189,7 +195,7 @@ func (c *Client) DoURLWithHeaders(ctx context.Context, method, absoluteURL strin
 	}
 
 	// Only send auth headers to the same host as the configured base URL.
-	sendAuth := urlHostMatches(c.baseURL, absoluteURL)
+	sendAuth := c.hostMatches(req.URL)
 	if err := c.applyAuth(req, method, sendAuth); err != nil {
 		return nil, err
 	}
@@ -303,15 +309,33 @@ func isUnsafeMethod(method string) bool {
 	}
 }
 
-// urlHostMatches returns true if two absolute URLs share the same host.
-func urlHostMatches(a, b string) bool {
-	ua, err := url.Parse(a)
-	if err != nil {
-		return false
+type hostKey struct {
+	scheme   string
+	hostname string
+	port     string
+}
+
+func newHostKey(u *url.URL) hostKey {
+	if u == nil {
+		return hostKey{}
 	}
-	ub, err := url.Parse(b)
-	if err != nil {
-		return false
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
 	}
-	return strings.EqualFold(ua.Hostname(), ub.Hostname())
+	return hostKey{scheme: strings.ToLower(u.Scheme), hostname: strings.ToLower(u.Hostname()), port: port}
+}
+
+func (h hostKey) matches(u *url.URL) bool {
+	other := newHostKey(u)
+	return h.hostname != "" && other.hostname != "" && h == other
+}
+
+func (c *Client) hostMatches(u *url.URL) bool {
+	return c.baseHost.matches(u)
 }

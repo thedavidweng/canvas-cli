@@ -37,7 +37,7 @@ func DownloadURL(ctx context.Context, client *Client, rawURL string, w io.Writer
 	// rate-limited 403 and 5xx responses; other hosts use DoURL, which does
 	// not send Canvas credentials.
 	var resp *http.Response
-	if parsed.IsAbs() && !urlHostMatches(client.baseURL, rawURL) {
+	if parsed.IsAbs() && !client.hostMatches(parsed) {
 		resp, err = client.DoURL(ctx, "GET", rawURL, nil)
 	} else {
 		resp, err = client.Do(ctx, "GET", parsed.Path, parsed.Query(), nil)

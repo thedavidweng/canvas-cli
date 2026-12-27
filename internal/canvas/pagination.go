@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -77,6 +78,11 @@ func parseLinkPart(part string, links map[string]string) {
 			continue
 		}
 		rel := strings.Trim(value, `"`)
+		switch rel {
+		case "current", "next", "last", "first", "prev":
+			links[rel] = linkURL
+			continue
+		}
 		links[strings.ToLower(rel)] = linkURL
 	}
 }
@@ -94,7 +100,7 @@ func paginatePages(ctx context.Context, client *Client, path string, query url.V
 		query = url.Values{}
 	}
 	if pageSize > 0 {
-		query.Set("per_page", fmt.Sprintf("%d", pageSize))
+		query.Set("per_page", strconv.Itoa(pageSize))
 	}
 
 	currentPath := path
@@ -258,6 +264,7 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 		chans[i] = make(chan pageFetchResult, 1)
 	}
 
+	baseQuery := template.Query()
 	jobs := make(chan int)
 	window := make(chan struct{}, workers)
 	var wg sync.WaitGroup
@@ -281,7 +288,7 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 			defer wg.Done()
 			for page := range jobs {
 				u := *template
-				q := u.Query()
+				q := maps.Clone(baseQuery)
 				q.Set("page", strconv.Itoa(page))
 				u.RawQuery = q.Encode()
 
@@ -290,7 +297,7 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 				if absolute {
 					resp, err = client.DoURL(ctx, "GET", u.String(), nil)
 				} else {
-					resp, err = client.Do(ctx, "GET", u.Path, u.Query(), nil)
+					resp, err = client.Do(ctx, "GET", u.Path, q, nil)
 				}
 				select {
 				case chans[page-startPage] <- pageFetchResult{resp: resp, err: err}:
@@ -357,15 +364,54 @@ func fetchNumberedPagesParallel(ctx context.Context, client *Client, template *u
 	return nil
 }
 
+func initialItemsCapacity(resp *http.Response, firstPageItems, limit int) int {
+	capacity := firstPageItems
+	estimated := false
+
+	if linkHeader := resp.Header.Get("Link"); linkHeader != "" {
+		links := ParseLinkHeader(linkHeader)
+		if lastPage, ok := numberedLastPage(links["last"]); ok {
+			currentPage := 1
+			if resp.Request != nil && resp.Request.URL != nil {
+				if page, err := strconv.Atoi(resp.Request.URL.Query().Get("page")); err == nil && page > 0 {
+					currentPage = page
+				}
+			}
+			pagesRemaining := lastPage - currentPage + 1
+			maxInt := int(^uint(0) >> 1)
+			if pagesRemaining >= 1 && firstPageItems != 0 && pagesRemaining <= maxInt/firstPageItems {
+				if total := firstPageItems * pagesRemaining; total > capacity {
+					capacity = total
+				}
+				estimated = true
+			}
+		}
+	}
+
+	if limit > 0 && (!estimated || capacity > limit) {
+		capacity = limit
+	}
+	return capacity
+}
+
 // Paginate auto-paginates a Canvas list endpoint and decodes all items.
 // If limit > 0, it stops after collecting that many items.
 // pageSize controls the per_page query parameter.
 func Paginate[T any](ctx context.Context, client *Client, path string, query url.Values, limit, pageSize int) ([]T, PaginationMeta, error) {
 	var allItems []T
+	firstPage := true
 	meta, err := paginatePages(ctx, client, path, query, limit, pageSize, func(resp *http.Response) (int, bool, error) {
 		var pageItems []T
 		if err := json.NewDecoder(resp.Body).Decode(&pageItems); err != nil {
 			return len(allItems), false, fmt.Errorf("failed to decode page: %w", err)
+		}
+		if firstPage {
+			firstPage = false
+			if len(pageItems) > 0 {
+				if capacity := initialItemsCapacity(resp, len(pageItems), limit); capacity > 0 {
+					allItems = make([]T, 0, capacity)
+				}
+			}
 		}
 
 		if limit > 0 {
