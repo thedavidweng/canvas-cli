@@ -129,6 +129,80 @@ func TestTransportConcurrent401RefreshesOnce(t *testing.T) {
 	}
 }
 
+func TestTransportConcurrent401RefreshFailureReturnsOriginalUnauthorized(t *testing.T) {
+	const workers = 8
+	var expired, refreshes atomic.Int32
+	release := make(chan struct{})
+	transport := &Transport{
+		Origin: &url.URL{Scheme: "https", Host: "canvas.example"},
+		Token:  "expired",
+		Base: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if expired.Add(1) == workers {
+				close(release)
+			}
+			select {
+			case <-release:
+				return testRoundTripResponse(req, http.StatusUnauthorized), nil
+			case <-time.After(5 * time.Second):
+				return testRoundTripResponse(req, http.StatusInternalServerError), nil
+			}
+		}),
+		Refresh: func(context.Context) (string, error) {
+			refreshes.Add(1)
+			time.Sleep(20 * time.Millisecond)
+			return "", fmt.Errorf("refresh failed")
+		},
+	}
+	target := transport.Origin.String() + "/api/v1/courses"
+	type result struct {
+		status int
+		err    error
+	}
+	results := make(chan result, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			req, err := http.NewRequest(http.MethodGet, target, strings.NewReader(""))
+			if err == nil {
+				var resp *http.Response
+				resp, err = transport.RoundTrip(req)
+				if resp != nil {
+					result := result{status: resp.StatusCode, err: err}
+					resp.Body.Close()
+					results <- result
+					return
+				}
+			}
+			results <- result{err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	errors, unauthorized := 0, 0
+	for result := range results {
+		if result.err != nil {
+			errors++
+			continue
+		}
+		if result.status == http.StatusUnauthorized {
+			unauthorized++
+		} else {
+			t.Errorf("status = %d, want 401", result.status)
+		}
+	}
+	if errors != 1 || unauthorized != workers-1 {
+		t.Fatalf("errors=%d unauthorized=%d, want 1 error and %d unauthorized responses", errors, unauthorized, workers-1)
+	}
+	if got := refreshes.Load(); got != 1 {
+		t.Fatalf("refreshes = %d, want 1", got)
+	}
+}
+
 func TestTransportRefreshOnceAcrossClientsAndPages(t *testing.T) {
 	refreshes, requests := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

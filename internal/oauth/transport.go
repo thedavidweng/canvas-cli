@@ -55,15 +55,15 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		ch := t.refreshCh
 		t.mu.Unlock()
-		resp.Body.Close()
 		<-ch
 		t.mu.Lock()
 		err := t.refreshErr
 		token := t.Token
 		t.mu.Unlock()
 		if err != nil {
-			return nil, err
+			return resp, nil
 		}
+		resp.Body.Close()
 		return t.replay(req, token)
 	}
 
