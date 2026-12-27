@@ -691,6 +691,23 @@ func TestFilterSince_DuplicateAndEscapedKeys(t *testing.T) {
 	}
 }
 
+func TestFilterSince_EncodingJSONKeySemantics(t *testing.T) {
+	since, _ := time.Parse(time.RFC3339, "2026-06-01T00:00:00Z")
+	items := []json.RawMessage{
+		json.RawMessage(`{"id":1,"updated_at":"2025-01-01T00:00:00Z","updated_at":null}`),
+		json.RawMessage(`{"id":2,"updated_at":1,"updated_at":"2025-01-01T00:00:00Z"}`),
+		json.RawMessage(`{"id":3,"UPDATED_AT":"2025-01-01T00:00:00Z"}`),
+		json.RawMessage(`{"id":4,"updated_at":null,"UPDATED_AT":"2027-01-01T00:00:00Z"}`),
+	}
+	result := filterSince(items, since)
+	if len(result) != 2 {
+		t.Fatalf("expected type-error and post-cutoff items to remain, got %d: %v", len(result), result)
+	}
+	if !bytes.Contains(result[0], []byte(`"id":2`)) || !bytes.Contains(result[1], []byte(`"id":4`)) {
+		t.Errorf("expected items 2 and 4 to remain, got %v", result)
+	}
+}
+
 func TestFilterSince_TimezoneOffsetsAndFractions(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-06-01T12:00:00Z")
 	items := []json.RawMessage{

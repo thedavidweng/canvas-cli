@@ -315,16 +315,58 @@ func scanTopLevelObject(data []byte, yield func(key, value []byte)) error {
 	}
 }
 
-func topLevelJSONValue(item json.RawMessage, want string) json.RawMessage {
-	var value json.RawMessage
-	if scanTopLevelObject(item, func(key, raw []byte) {
-		if rawJSONKeyEquals(key, want) {
-			value = raw
-		}
-	}) != nil {
-		return nil
+func rawJSONKeyEqualsFold(raw []byte, want string) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
 	}
-	return value
+	body := raw[1 : len(raw)-1]
+	if bytes.IndexByte(body, '\\') >= 0 {
+		var key string
+		return json.Unmarshal(raw, &key) == nil && strings.EqualFold(key, want)
+	}
+	if len(body) != len(want) {
+		return false
+	}
+	ascii := true
+	for i, c := range body {
+		if c >= 0x80 {
+			ascii = false
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		w := want[i]
+		if w >= 'A' && w <= 'Z' {
+			w += 'a' - 'A'
+		}
+		if c != w {
+			return false
+		}
+	}
+	if ascii {
+		return true
+	}
+	return strings.EqualFold(string(body), want)
+}
+
+func topLevelUpdatedAt(item json.RawMessage) (value json.RawMessage, typeError bool) {
+	if scanTopLevelObject(item, func(key, raw []byte) {
+		if !rawJSONKeyEqualsFold(key, "updated_at") {
+			return
+		}
+		if bytes.Equal(raw, []byte("null")) {
+			return
+		}
+		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+			value = raw
+			return
+		}
+		typeError = true
+	}) != nil {
+		return nil, false
+	}
+	return value, typeError
 }
 
 func parseDecimalDigits(raw []byte) (int, bool) {
@@ -465,8 +507,8 @@ func filterSince(items []json.RawMessage, since time.Time) []json.RawMessage {
 	}
 	var filtered []json.RawMessage
 	for _, item := range items {
-		rawUpdatedAt := topLevelJSONValue(item, "updated_at")
-		if len(rawUpdatedAt) == 0 {
+		rawUpdatedAt, typeError := topLevelUpdatedAt(item)
+		if typeError || len(rawUpdatedAt) == 0 {
 			filtered = append(filtered, item)
 			continue
 		}
