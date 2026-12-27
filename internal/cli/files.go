@@ -173,7 +173,7 @@ func newFilesUploadCmd() *cobra.Command {
 			filePath, _ := cmd.Flags().GetString("file")
 			content, err := os.ReadFile(filePath)
 			if err != nil {
-				return nil, 0, fmt.Errorf("read file %s: %w", filePath, err)
+				return nil, 0, &mutationInputError{err: fmt.Errorf("read file %s: %w", filePath, err)}
 			}
 			fileID, err := canvas.UploadFile(ctx, client, courseID, filePath, content)
 			if err != nil {
