@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.2](https://github.com/thedavidweng/canvas-cli/compare/v0.6.1...v0.6.2) (2026-12-27)
+
+
+### Performance
+
+* **canvas:** remove reflection from typed pagination ([#88](https://github.com/thedavidweng/canvas-cli/issues/88)) ([3768192](https://github.com/thedavidweng/canvas-cli/commit/37681922798173277e4ae4d41e0f73bd21604ee2))
+* **cli:** stream raw export context JSON ([#89](https://github.com/thedavidweng/canvas-cli/issues/89)) ([a948bb9](https://github.com/thedavidweng/canvas-cli/commit/a948bb987454fe855eecefe6d84183fa51f515e5))
+* **output,audit:** buffer rendering and audit writes ([#87](https://github.com/thedavidweng/canvas-cli/issues/87)) ([88cee47](https://github.com/thedavidweng/canvas-cli/commit/88cee47d918a28ce6e48c09e6d2018c84543f0cb))
+* parallelize OAuth transport refresh ([#85](https://github.com/thedavidweng/canvas-cli/issues/85)) ([874b0e9](https://github.com/thedavidweng/canvas-cli/commit/874b0e9eea51eecaf6b242b19c72264fca0317c6))
+
 ## [0.6.1](https://github.com/thedavidweng/canvas-cli/compare/v0.6.0...v0.6.1) (2026-12-26)
 
 
