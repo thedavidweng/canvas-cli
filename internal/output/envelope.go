@@ -15,24 +15,24 @@ const SchemaVersion = canvas.SchemaVersion
 // envelope carries a fresh request_id (uuid v4). Optional meta overrides are
 // merged onto the base Meta.
 func NewSuccess(data any, command string, metaOverrides ...canvas.Meta) canvas.Envelope {
-	m := canvas.Meta{
-		SchemaVersion: SchemaVersion,
-		Command:       command,
-		RequestID:     uuid.NewString(),
-	}
-	if len(metaOverrides) > 0 {
-		mergeMeta(&m, &metaOverrides[0])
-	}
 	return canvas.Envelope{
 		OK:   true,
 		Data: data,
-		Meta: m,
+		Meta: newMeta(command, metaOverrides...),
 	}
 }
 
 // NewError builds an error Envelope with ok=false. Every envelope carries a
 // fresh request_id (uuid v4). Optional meta overrides are merged onto the base Meta.
 func NewError(err *canvas.ErrorInfo, command string, metaOverrides ...canvas.Meta) canvas.Envelope {
+	return canvas.Envelope{
+		OK:    false,
+		Error: err,
+		Meta:  newMeta(command, metaOverrides...),
+	}
+}
+
+func newMeta(command string, metaOverrides ...canvas.Meta) canvas.Meta {
 	m := canvas.Meta{
 		SchemaVersion: SchemaVersion,
 		Command:       command,
@@ -41,11 +41,7 @@ func NewError(err *canvas.ErrorInfo, command string, metaOverrides ...canvas.Met
 	if len(metaOverrides) > 0 {
 		mergeMeta(&m, &metaOverrides[0])
 	}
-	return canvas.Envelope{
-		OK:    false,
-		Error: err,
-		Meta:  m,
-	}
+	return m
 }
 
 // mergeMeta applies non-zero fields from override onto base in place.

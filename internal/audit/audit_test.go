@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thedavidweng/canvas-cli/internal/canvas"
@@ -195,6 +196,70 @@ func TestWriteEvent_FileCreatedIfMissing(t *testing.T) {
 	}
 }
 
+func TestWriteEvent_RecreatesDeletedDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "audit-dir")
+	path := filepath.Join(dir, "audit.jsonl")
+
+	a := NewAuditor(path, true)
+	if err := a.WriteEvent(testEvent()); err != nil {
+		t.Fatalf("first WriteEvent: %v", err)
+	}
+	if !a.dirCreated {
+		t.Fatal("dirCreated is false after first WriteEvent")
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+
+	ev := testEvent()
+	ev.Command = "grades.set"
+	if err := a.WriteEvent(ev); err != nil {
+		t.Fatalf("second WriteEvent after directory removal: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read recreated audit file: %v", err)
+	}
+	lines := splitLines(string(data))
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 recreated line, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], "grades.set") {
+		t.Errorf("recreated line does not contain second command: %q", lines[0])
+	}
+}
+
+func TestWriteEvent_ConcurrentWrites(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.jsonl")
+	a := NewAuditor(path, true)
+
+	const writes = 8
+	var wg sync.WaitGroup
+	for i := range writes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := testEvent()
+			ev.Command = "test.command"
+			ev.ResponseStatus = 200 + i
+			if err := a.WriteEvent(ev); err != nil {
+				t.Errorf("WriteEvent: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read audit file: %v", err)
+	}
+	if lines := splitLines(string(data)); len(lines) != writes {
+		t.Fatalf("expected %d lines, got %d", writes, len(lines))
+	}
+}
+
 func TestDefaultPath_ReturnsValidPath(t *testing.T) {
 	got := defaultPath()
 	if got == "" {
@@ -245,6 +310,13 @@ func TestHashBody_DeterministicSHA256(t *testing.T) {
 	// SHA256 hex is 64 chars; prefix adds 7 → 71 total.
 	if len(h1) != 7+len(strings.TrimPrefix(h1, "sha256:")) {
 		t.Errorf("unexpected hash length: %d", len(h1))
+	}
+}
+
+func TestHashBody_KnownSHA256Vector(t *testing.T) {
+	want := "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	if got := HashBody(""); got != want {
+		t.Errorf("HashBody(empty) = %q, want %q", got, want)
 	}
 }
 
