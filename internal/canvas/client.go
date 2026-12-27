@@ -310,6 +310,7 @@ func isUnsafeMethod(method string) bool {
 }
 
 type hostKey struct {
+	scheme   string
 	hostname string
 	port     string
 }
@@ -327,7 +328,7 @@ func newHostKey(u *url.URL) hostKey {
 			port = "443"
 		}
 	}
-	return hostKey{hostname: strings.ToLower(u.Hostname()), port: port}
+	return hostKey{scheme: strings.ToLower(u.Scheme), hostname: strings.ToLower(u.Hostname()), port: port}
 }
 
 func (h hostKey) matches(u *url.URL) bool {
