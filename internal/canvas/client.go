@@ -17,7 +17,7 @@ type Client struct {
 	httpClient       *http.Client
 	cookieHTTPClient *http.Client
 	baseURL          string
-	baseHost         string
+	baseHost         hostKey
 	token            string
 	cookie           string
 	csrfToken        string
@@ -34,9 +34,9 @@ func NewClient(baseURL, token, version string, timeout time.Duration, retries in
 	if retries < 0 {
 		retries = 0
 	}
-	baseHost := ""
+	var baseHost hostKey
 	if parsed, err := url.Parse(trimmed); err == nil {
-		baseHost = strings.ToLower(parsed.Host)
+		baseHost = newHostKey(parsed)
 	}
 	transport := newCanvasTransport()
 	hc := &http.Client{Transport: transport, Timeout: timeout}
@@ -309,10 +309,32 @@ func isUnsafeMethod(method string) bool {
 	}
 }
 
-func (c *Client) hostMatches(u *url.URL) bool {
-	return parsedHostMatches(c.baseHost, u)
+type hostKey struct {
+	hostname string
+	port     string
 }
 
-func parsedHostMatches(baseHost string, u *url.URL) bool {
-	return baseHost != "" && u != nil && u.Host != "" && strings.EqualFold(baseHost, u.Host)
+func newHostKey(u *url.URL) hostKey {
+	if u == nil {
+		return hostKey{}
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return hostKey{hostname: strings.ToLower(u.Hostname()), port: port}
+}
+
+func (h hostKey) matches(u *url.URL) bool {
+	other := newHostKey(u)
+	return h.hostname != "" && other.hostname != "" && h == other
+}
+
+func (c *Client) hostMatches(u *url.URL) bool {
+	return c.baseHost.matches(u)
 }

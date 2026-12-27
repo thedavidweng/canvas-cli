@@ -184,7 +184,7 @@ func hostMatches(baseURL, locationURL string) bool {
 	if err != nil {
 		return false
 	}
-	return parsedHostMatches(base.Host, loc)
+	return newHostKey(base).matches(loc)
 }
 
 // hasAuthPathPrefix returns true if the URL path starts with a common
