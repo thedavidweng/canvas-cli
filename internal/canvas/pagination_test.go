@@ -135,13 +135,13 @@ func TestPaginateEmptyFirstPage(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, "tok", "0.1.0", 5*time.Second, 0)
-	items, meta, err := Paginate[item](context.Background(), c, "/api/v1/items", nil, 0, 100)
+	items, meta, err := Paginate[item](context.Background(), c, "/api/v1/items", nil, 2, 100)
 	if err != nil {
 		t.Fatalf("Paginate() error: %v", err)
 	}
 
-	if len(items) != 0 {
-		t.Errorf("len(items) = %d, want 0", len(items))
+	if items != nil {
+		t.Errorf("items = %#v, want nil", items)
 	}
 	if meta.RequestCount != 1 {
 		t.Errorf("RequestCount = %d, want 1", meta.RequestCount)

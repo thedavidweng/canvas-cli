@@ -407,8 +407,10 @@ func Paginate[T any](ctx context.Context, client *Client, path string, query url
 		}
 		if firstPage {
 			firstPage = false
-			if capacity := initialItemsCapacity(resp, len(pageItems), limit); capacity > 0 {
-				allItems = make([]T, 0, capacity)
+			if len(pageItems) > 0 {
+				if capacity := initialItemsCapacity(resp, len(pageItems), limit); capacity > 0 {
+					allItems = make([]T, 0, capacity)
+				}
 			}
 		}
 
