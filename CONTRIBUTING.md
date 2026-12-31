@@ -57,7 +57,7 @@ These are fixed and should not be revisited in pull requests:
 
 ## Testing
 
-Every change must include tests. Required categories:
+Follow the [shared test rules](https://github.com/thedavidweng/.github/blob/main/AGENTS.md#tests-and-ci): add a test only when it catches a bug that no existing test catches. Use the category that fits:
 
 - **Unit tests**: pure logic, no HTTP. Test helpers, parsers, formatters.
 - **Integration tests**: use `testutil.MockCanvas` to simulate Canvas API responses. Cover success path, error path, pagination, rate limiting.
